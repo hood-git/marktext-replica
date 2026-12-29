@@ -415,8 +415,22 @@ function normalizeUpdateManifest(raw) {
   };
 }
 
+async function fetchUpdateBufferWithRetry(url, maxBytes, timeoutMs) {
+  let lastError;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await fetchUpdateBuffer(url, maxBytes, timeoutMs);
+    } catch (error) {
+      lastError = error;
+      if (error && error.code === 'invalid_manifest') throw error;
+      if (attempt === 0) await new Promise((resolveDelay) => setTimeout(resolveDelay, 650));
+    }
+  }
+  throw lastError;
+}
+
 async function fetchUpdateManifest(manifestUrl) {
-  const buffer = await fetchUpdateBuffer(manifestUrl, UPDATE_MANIFEST_LIMIT, 12000);
+  const buffer = await fetchUpdateBufferWithRetry(manifestUrl, UPDATE_MANIFEST_LIMIT, 12000);
   let parsed;
   try {
     parsed = JSON.parse(buffer.toString('utf8').replace(/^\uFEFF/, ''));
@@ -437,7 +451,7 @@ async function fetchUpdatePartsText(baseUrl, parts) {
     if (new URL(partUrl).origin !== base.origin) {
       throw Object.assign(new Error('update_part_origin'), { code: 'network_error' });
     }
-    const buffer = await fetchUpdateBuffer(partUrl, UPDATE_PART_LIMIT, 25000);
+    const buffer = await fetchUpdateBufferWithRetry(partUrl, UPDATE_PART_LIMIT, 25000);
     total += buffer.length;
     if (total > UPDATE_MAX_TOTAL + 1024 * 1024) {
       throw Object.assign(new Error('update_too_large'), { code: 'invalid_manifest' });
