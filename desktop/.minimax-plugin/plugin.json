@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "name": "miniapp-8cd41f96-3c8d-4c23-b85e-8d2ae2e251f3",
+  "displayName": "MarkText",
+  "version": "1.1.0",
+  "description": "复刻原生 MarkText 0.24 的本地 Markdown 编辑器：实时编辑、大纲、文档库、主题、导出与 GitHub 自动更新。",
+  "author": "User",
+  "icon": "icon.png",
+  "category": "Other",
+  "exampleQueries": [
+    "打开 MarkText 写 Markdown",
+    "用 MarkText 复刻版编辑文档"
+  ],
+  "apps": [],
+  "mcpServers": [],
+  "skills": []
+}
