@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "version": "1.1.0",
+  "publishedAt": "2026-12-29T07:39:00.784Z",
+  "notes": [
+    "新增：帮助菜单「检查更新」，自动检查并从 GitHub 下载安装新版本",
+    "修复：导入文档的 LaTeX 行间/行内公式、\\boxed 与 \\underbrace 显示",
+    "修复：ChatGPT 文件引用与 sandbox 链接显示为可读标签",
+    "修复：```svg 围栏显示为原理图，并保留「编辑源码」入口",
+    "安卓端：新增联网检查更新、下载校验 SHA-256 并调起系统安装程序"
+  ],
+  "desktop": {
+    "version": "1.1.0",
+    "size": 302346,
+    "sha256": "f2edd302d25157a8aa08043f93ca37f3371519a20602bc6cd616f68d95b734f0",
+    "parts": [
+      "desktop/desktop-1.1.0.bundle.b64.part0",
+      "desktop/desktop-1.1.0.bundle.b64.part1",
+      "desktop/desktop-1.1.0.bundle.b64.part2"
+    ]
+  },
+  "android": {
+    "versionCode": 2,
+    "versionName": "1.1.0",
+    "size": 636200,
+    "sha256": "219784f8593f72307a57fee7f5933f16e85a9995e4f8a54cf8fe8a7e0ada1f6f",
+    "parts": [
+      "android/marktext-android-1.1.0.apk.b64.part0",
+      "android/marktext-android-1.1.0.apk.b64.part1",
+      "android/marktext-android-1.1.0.apk.b64.part2",
+      "android/marktext-android-1.1.0.apk.b64.part3",
+      "android/marktext-android-1.1.0.apk.b64.part4"
+    ]
+  }
+}
