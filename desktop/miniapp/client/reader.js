@@ -12,18 +12,39 @@
     if(typeof raw!=='string')throw Error('未找到 PDF 字体资源');
     return Uint8Array.from(atob(raw),ch=>ch.charCodeAt(0));
   }
-  class CMaps {async fetch({name}) {return {cMapData:bytes(name+'.bcmap'),isCompressed:true};}}
-  class Fonts {async fetch({filename}) {return bytes(filename);}}
+  class CMaps {async fetch({name}) {await files.load('pdf-data');return {cMapData:bytes(name+'.bcmap'),isCompressed:true};}}
+  class Fonts {async fetch({filename}) {await files.load('pdf-data');return bytes(filename);}}
   async function pdfLibraries(){
-    await files.load('pdf');
-    await Promise.all([files.load('pdf.worker'),files.load('pdf-data')]);
+    // CMaps and legacy fonts are requested by PDF.js only when a page needs one.
+    await Promise.all([files.load('pdf'),files.load('pdf.worker')]);
+    if (window.pdfjsWorker) return null;
+    let port,url;
+    try{
+      const source='('+window.MTPdfWorkerFactory.toString()+')();';
+      url=URL.createObjectURL(new Blob([source],{type:'text/javascript'}));
+      port=new Worker(url);
+      await new Promise((resolve,reject)=>{
+        const timer=setTimeout(()=>reject(Error('worker timeout')),5500);
+        port.onmessage=e=>{
+          if(e.data?.action!=='ready')return;
+          port.onmessage=port.onerror=null;clearTimeout(timer);resolve();
+        };
+        port.onerror=e=>{e.preventDefault();clearTimeout(timer);reject(Error('worker failed'));};
+      });
+      return port;
+    }catch{
+      port?.terminate();
+      window.pdfjsWorker=window.MTPdfWorkerFactory();
+      return null;
+    }finally{if(url)URL.revokeObjectURL(url);}
   }
+
   // Convert only ordinary document structure. No imported styles, scripts,
   // frames, external image URLs, or event attributes enter the application.
   async function word(file) {
-    await files.zipData(file,true);
-    await files.load('word');
-    const result=await mammoth.convertToHtml({arrayBuffer:await file.arrayBuffer()},{
+    const [buffer]=await Promise.all([file.arrayBuffer(),files.load('word'),files.load('zip')]);
+    await files.zipData(file,true,buffer);
+    const result=await mammoth.convertToHtml({arrayBuffer:buffer},{
       externalFileAccess:false,includeEmbeddedStyleMap:false,ignoreEmptyParagraphs:false,
       styleMap:['p[style-name=\'标题\'] => h1:fresh','p[style-name=\'标题 1\'] => h1:fresh','p[style-name=\'标题 2\'] => h2:fresh','p[style-name=\'标题 3\'] => h3:fresh']
     });
@@ -104,17 +125,21 @@
     const wrap=$('.reader-view'),note=$('.reader-message'),nav=$('footer input'),form=$('form'),find=$('form input');
     const setStatus=text=>{note.textContent=text;};
     let page=1,zoom=1,seq=0,pdf,task,render,article,resizeTimer,searchId=0,query='',match=-1;
-    let rendered=0;
+    let rendered=0,port=null,lastWidth=0;
     const textCache=new Map();
     const live=()=>current?.d===d;
     function dispose(){
       seq++;searchId++;clearTimeout(resizeTimer);ro.disconnect();
-      render?.cancel();task?.destroy().catch(()=>{});
+      render?.cancel();
+      const shutdown=task?.destroy();
+      if(shutdown)shutdown.catch(()=>{}).finally(()=>port?.terminate());else port?.terminate();
       const canvas=$('canvas');if(canvas)canvas.width=canvas.height=0;
       CSS.highlights?.delete('mt-match');
     }
     const ro=new ResizeObserver(()=>{
-      if(pdf){clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>draw(false),140);}
+      if(!pdf || lastWidth===wrap.clientWidth)return;
+      clearTimeout(resizeTimer);
+      resizeTimer=setTimeout(()=>{if(lastWidth!==wrap.clientWidth)draw(false);},140);
     });
     current={d,dispose};
     document.body.append(d);
@@ -153,7 +178,8 @@
         const source=await pdf.getPage(n);
         if(id!==seq)return;
         const natural=source.getViewport({scale:1});
-        const scale=Math.min(1100,Math.max(120,wrap.clientWidth-26))*zoom/natural.width;
+        lastWidth=wrap.clientWidth;
+        const scale=Math.min(1100,Math.max(120,lastWidth-26))*zoom/natural.width;
         const vp=source.getViewport({scale});
         const density=Math.min(Math.max(1.5,devicePixelRatio),Math.sqrt(8500000/(vp.width*vp.height)),8000/Math.max(vp.width,vp.height));
         const sheet=make('div','reader-sheet'),canvas=make('canvas'),layer=make('div','reader-text');
@@ -170,7 +196,7 @@
         try{
           const content=await source.getTextContent();
           if(id!==seq)return;
-          textCache.set(n,content.items.map(x=>x.str||'').join(''));
+          textCache.set(n,content.items.map(x=>x.str||'').join('').toLowerCase());
           const textLayer=new pdfjsLib.TextLayer({textContentSource:content,viewport:vp,container:layer});
           rotateText(layer,vp);
           await textLayer.render();
@@ -211,11 +237,11 @@
           const p=await pdf.getPage(n);
           const words=await p.getTextContent();
           if(sid!==searchId)return;
-          textCache.set(n,words.items.map(x=>x.str||'').join(''));
+          textCache.set(n,words.items.map(x=>x.str||'').join('').toLowerCase());
           if(n!==rendered)p.cleanup();
         }
-        const text=pdf?textCache.get(n):article.textContent;
-        const pos=text.toLowerCase().indexOf(key,i===0?start:0);
+        if(!pdf&&!textCache.has(1))textCache.set(1,article.textContent.toLowerCase());
+        const pos=textCache.get(n).indexOf(key,i===0?start:0);
         if(pos>=0){
           match=pos;page=n;
           $('form span').textContent=i===count?'已回绕':'已找到';
@@ -233,7 +259,7 @@
     }
     nav.onchange=()=>go(+nav.value);nav.onkeydown=e=>{if(e.key==='Enter')nav.blur();};
     act('prev').onclick=()=>go(page-1);act('next').onclick=()=>go(page+1);
-    function scale(n){zoom=Math.min(4,Math.max(.6,+n.toFixed(2)));void draw(false);}
+    function scale(n){const next=Math.min(4,Math.max(.6,+n.toFixed(2)));if(next!==zoom){zoom=next;void draw(false);}}
     act('minus').onclick=()=>scale(zoom/1.25);act('plus').onclick=()=>scale(zoom*1.25);act('fit').onclick=()=>scale(1);
     act('find').onclick=()=>{form.hidden=false;find.focus();};
     act('done').onclick=()=>{searchId++;query='';match=-1;form.hidden=true;CSS.highlights?.delete('mt-match');};
@@ -250,11 +276,14 @@
       const file=item.file||new File([stored],item.name);
       if(file.size>files.limit)throw Error('文件超过 128 MB');
       if(isPdf){
-        await pdfLibraries();if(!live())return;
-        const data=await file.arrayBuffer();
-        if(!live())return;
-        task=pdfjsLib.getDocument({data,isEvalSupported:false,enableXfa:false,useWorkerFetch:false,
-          CMapReaderFactory:CMaps,StandardFontDataFactory:Fonts,useSystemFonts:true});
+        const [worker,data]=await Promise.all([pdfLibraries(),file.arrayBuffer()]);
+        port=worker;
+        if(!live()){port?.terminate();return;}
+        pdfjsLib.GlobalWorkerOptions.workerPort=port;
+        try {
+          task=pdfjsLib.getDocument({data,isEvalSupported:false,enableXfa:false,useWorkerFetch:false,
+            CMapReaderFactory:CMaps,StandardFontDataFactory:Fonts,useSystemFonts:true});
+        }finally{pdfjsLib.GlobalWorkerOptions.workerPort=null;}
         task.onPassword=(submit,reason)=>{
           if(!live())return;
           setStatus(reason===2?'密码错误，请重试':'此 PDF 需要密码');
@@ -264,7 +293,7 @@
         };
         pdf=await task.promise;
         if(!live())return;
-        ro.observe(wrap);
+        lastWidth=wrap.clientWidth;ro.observe(wrap);
       }else{
         article=await word(file);
         if(!live())return;

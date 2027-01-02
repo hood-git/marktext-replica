@@ -8,7 +8,7 @@
 
   var STORAGE_KEY = 'marktext.replica.v1';
   var VIEW_KEY = 'marktext.replica.view.v1';
-  var APP_VERSION = '1.2.0';
+  var APP_VERSION = '1.2.1';
   var DEFAULT_SETTINGS = {
     theme: 'system',
     fontSize: 16,
@@ -312,14 +312,48 @@
 
   function createOfflineStore(kind) {
     var bridge = kind === 'android' ? window.AndroidBridge : null;
-    function persist() {
-      var payload = JSON.stringify({ docs: state.docs, settings: state.settings, activeId: state.activeId });
-      if (bridge) {
-        bridge.saveState(payload);
-      } else {
-        window.localStorage.setItem(STORAGE_KEY, payload);
+    // The bridge acknowledges a save only after the atomic file is committed.
+    // Preserve one immutable view of each row while later typing continues.
+    var prior=new Map(), tail=Promise.resolve(), sequence=0, ack=null;
+    const incremental=bridge && typeof bridge.saveChanges==='function';
+    if(incremental)window.__stateSaved=function(key,ok){
+      if(ack && ack.key===key){
+        const job=ack;ack=null;
+        if(ok)job.resolve();else job.reject(Error('无法保存本机文档'));
       }
+    };
+    function persist(){
+      if(!incremental){
+        var payload=JSON.stringify({docs:state.docs,settings:state.settings,activeId:state.activeId});
+        if(bridge)bridge.saveState(payload);
+        else window.localStorage.setItem(STORAGE_KEY,payload);
+        return;
+      }
+      const rows=state.docs.map(d=>({...d}));
+      const activeId=state.activeId,settings={...state.settings};
+      const run=tail.then(async()=>{
+        const dirty=[],changes=[],next=new Map();
+        for(const d of rows){
+          const old=prior.get(d.id);
+          if(!old||old.content!==d.content||old.updatedAt!==d.updatedAt||old.title!==d.title||
+             old.folder!==d.folder||old.createdAt!==d.createdAt){
+            dirty.push(d.id);changes.push(JSON.stringify(d));
+          }
+          next.set(d.id,d);
+        }
+        const key=++sequence;
+        try {
+          await new Promise((resolve,reject)=>{
+            ack={key,resolve,reject};
+            bridge.saveChanges(String(key),JSON.stringify({ids:[...next.keys()],dirty,settings,activeId}),changes.join('\n'));
+          });
+          prior=next;
+        } catch(e) {ack=null;prior.clear();throw e;}
+      });
+      tail=run.catch(()=>{});
+      return run;
     }
+
     return {
       kind: kind,
       async load() {
@@ -349,7 +383,7 @@
       },
       async saveSettings(next) { return normalizeSettings(next); },
       async setActive() { /* stored in the snapshot at commit */ },
-      async commit() { persist(); }
+      async commit() { return persist(); }
     };
   }
 
@@ -402,8 +436,12 @@
     for (var i = 0; i < state.docs.length; i += 1) if (state.docs[i].id === id) current = state.docs[i];
     if (!current) return null;
     var merged = Object.assign({}, current, patch, { id: id });
+    var beforeSave = current.content;
     var updated = await store.updateDoc(merged);
+    // Do not replace a newer edit with an earlier server response.
+    if (activeDoc() === current && current.content !== beforeSave) {updated.content=current.content;updated.updatedAt=current.updatedAt;}
     var doc = normalizeDoc(updated);
+    if (current.content === doc.content && libraryInfo.has(current)) libraryInfo.set(doc, libraryInfo.get(current));
     for (var j = 0; j < state.docs.length; j += 1) {
       if (state.docs[j].id === id) { state.docs[j] = doc; break; }
     }
@@ -435,12 +473,32 @@
 
   /* ---------------- Dirty/save engine ---------------- */
 
+  var parsedContent = null, parsedBlocks = null, cachedSource = null;
+  var libraryInfo = new WeakMap();
+  function parseActive(text) {
+    if (parsedContent !== text) {
+      parsedBlocks = MTMD.parseMarkdown(text);
+      parsedContent = text;
+    }
+    return parsedBlocks;
+  }
+  function docInfo(doc, blocks) {
+    var cached = libraryInfo.get(doc);
+    if (!cached || cached.text !== doc.content) {
+      blocks = blocks || MTMD.parseMarkdown(doc.content);
+      cached = { text: doc.content, snippet: truncate(makeSnippet(doc.content, blocks), 96) };
+      cached.stats = MTMD.countStats(doc.content, blocks, cached);
+      libraryInfo.set(doc, cached);
+    }
+    return cached;
+  }
   function refreshCache() {
     var doc = activeDoc();
-    var md = doc ? MTMD.normalizeMarkdown(doc.content) : '';
-    ui.blocks = doc ? MTMD.parseMarkdown(md) : [];
-    ui.headings = doc ? MTMD.extractHeadings(ui.blocks) : [];
-    ui.stats = doc ? MTMD.countStats(md) : { words: 0, characters: 0, charactersWithSpaces: 0, paragraphs: 0 };
+    cachedSource = doc && doc.content;
+    var blocks = doc ? parseActive(cachedSource) : [];
+    if (blocks !== ui.blocks) ui.headings = MTMD.extractHeadings(blocks);
+    ui.blocks = blocks;
+    ui.stats = doc ? docInfo(doc, blocks).stats : { words: 0, characters: 0, charactersWithSpaces: 0, paragraphs: 0 };
     if (ui.activeHeading === null || !ui.headings.some(function (h) { return h.index === ui.activeHeading; })) {
       ui.activeHeading = ui.headings.length ? ui.headings[0].index : null;
     }
@@ -469,6 +527,7 @@
       return d ? MTMD.normalizeMarkdown(d.content) : '';
     }
     var raw = ui.editingEl.value.replace(/\r\n?/g, '\n');
+    if (cachedSource === activeDoc()?.content && (ui.editing.isNew ? !raw.trim() : ui.blocks[ui.editing.index]?.raw === raw)) return cachedSource;
     var raws = ui.blocks.map(function (b) { return b.raw; });
     if (ui.editing.isNew) {
       if (raw.trim()) raws.splice(Math.min(ui.editing.index, raws.length), 0, raw);
@@ -488,7 +547,7 @@
     if (md === doc.content) return;
     doc.content = md;
     doc.updatedAt = Date.now();
-    ui.stats = MTMD.countStats(md);
+    ui.stats = docInfo(doc, parseActive(md)).stats;
     dirtyCounter += 1;
     ui.saveState = 'dirty';
     renderTitlebar();
@@ -801,7 +860,7 @@
       '      </div>',
       '    </div>',
       '    <div class="mobile-lib-tools">',
-      '      <div class="import-hint">支持 MD、PDF、DOCX 和 ZIP，可多选文档与配图</div><div class="mobile-lib-search">' + icon('search') + '<input id="mobile-lib-search" type="search" placeholder="搜索文档" aria-label="搜索文档" autocomplete="off"></div>',
+      '      <div class="import-hint">支持 MD、PDF、DOCX 和 ZIP，自动载入配图</div><div class="mobile-lib-search">' + icon('search') + '<input id="mobile-lib-search" type="search" placeholder="搜索文档" aria-label="搜索文档" autocomplete="off"></div>',
       '    </div>',
       '    <div class="mobile-lib-list" id="mobile-lib-list"></div>',
       '  </section>',
@@ -1016,14 +1075,58 @@
       '  <button type="button" class="btn btn-sm" data-action="open-file">' + icon('folderOpen') + '<span>打开</span></button>',
       '</div>',
       '<div class="side-search"><span class="side-search-icon">' + icon('search') + '</span><input id="file-search" type="search" placeholder="搜索文档" aria-label="搜索文档" value="' + MTMD.escape(ui.fileSearch) + '" autocomplete="off"></div>',
-      '<div class="side-section-label">文档库 · ' + (state.docs.length + MTFiles.library.length) + ' 篇</div><div class="import-hint">MD / PDF / DOCX / ZIP<br>可同时选择文档和配图</div>',
+      '<div class="side-section-label">文档库 · ' + (state.docs.length + MTFiles.library.length) + ' 篇</div><div class="import-hint">MD / PDF / DOCX / ZIP<br>自动载入已授权目录中的配图</div>',
       '<div id="files-list"></div>'
     ].join('');
   }
 
+  // The first library frame needs only filenames. Index the other documents in
+  // idle slices instead of parsing the entire library in the input handler.
+  let infoQueue=[], queuedDocs=new WeakSet(), indexTask=0, indexNeeded=false;
+  const pendingInfo={snippet:'正在读取…',stats:{words:'…'},search:''};
+  function indexSlice(deadline) {
+    const start=performance.now();
+    indexTask=0;
+    if(ui.mobileView!=='library' && ui.sidebarPanel!=='files'){
+      infoQueue=[]; queuedDocs=new WeakSet();return;
+    }
+    do {
+      const doc=infoQueue.shift();
+      if(!doc)break;
+      queuedDocs.delete(doc);
+      if(!state.docs.includes(doc))continue;
+      const info=docInfo(doc);
+      for(const button of $$('[data-open-doc="'+doc.id+'"]')) {
+        const meta=button.querySelector('.file-meta,.mlib-meta');
+        const snippet=button.querySelector('.mlib-snippet');
+        if(meta)meta.textContent=(doc.folder||'我的文档')+' · '+info.stats.words+' 字 · '+formatTime(doc.updatedAt);
+        if(snippet)snippet.textContent=info.snippet;
+      }
+    } while(infoQueue.length && performance.now()-start<7 && (!deadline||deadline.timeRemaining()>2));
+    if(infoQueue.length)scheduleIndex();
+    else if(indexNeeded){
+      indexNeeded=false;
+      if(ui.sidebarPanel==='files'&&ui.fileSearch)renderSidebarFilesList();
+      if(ui.mobileView==='library'&&ui.mobileLibSearch)renderMobileLibraryList();
+    }
+  }
+  function scheduleIndex(){
+    if(indexTask)return;
+    indexTask=window.requestIdleCallback?requestIdleCallback(indexSlice,{timeout:180}):setTimeout(indexSlice,16);
+  }
+  function listInfo(doc,searching=false) {
+    const cached=libraryInfo.get(doc);
+    if(cached && cached.text===doc.content)return cached;
+    if(state.docs.length<=6 && doc.content.length<100000)return docInfo(doc);
+    if(!queuedDocs.has(doc)){infoQueue.push(doc);queuedDocs.add(doc);scheduleIndex();}
+    if(searching)indexNeeded=true;
+    return pendingInfo;
+  }
+
+
   function fileRowHTML(doc) {
     var active = doc.id === state.activeId;
-    var words = MTMD.countStats(doc.content).words;
+    var words = listInfo(doc).stats.words;
     return '<div class="file-row' + (active ? ' is-active' : '') + '">' +
       '<button type="button" class="file-item' + (active ? ' is-active' : '') + '" data-open-doc="' + MTMD.escape(doc.id) + '"' + (active ? ' aria-current="true"' : '') + '>' +
       '<span class="file-icon">' + icon('fileText') + '</span>' +
@@ -1037,7 +1140,7 @@
     var q = String(query || '').trim().toLowerCase();
     if (!q) return state.docs.slice();
     return state.docs.filter(function (d) {
-      return d.title.toLowerCase().indexOf(q) >= 0 || String(d.folder || '').toLowerCase().indexOf(q) >= 0 || MTMD.toPlainText(d.content).slice(0, 500).toLowerCase().indexOf(q) >= 0;
+      return d.title.toLowerCase().indexOf(q) >= 0 || String(d.folder || '').toLowerCase().indexOf(q) >= 0 || listInfo(d,true).search.indexOf(q) >= 0;
     });
   }
 
@@ -1047,7 +1150,7 @@
     var docs = filterDocs(ui.fileSearch);
     var refs = MTReader.rows(ui.fileSearch);
     if (!refs && !docs.length) {
-      wrap.innerHTML = '<div class="files-empty">' + (ui.fileSearch.trim() ? '没有匹配的文档。' : '文档库为空，点击上方「新建」或「打开」开始。') + '</div>';
+      wrap.innerHTML = '<div class="files-empty">' + (ui.fileSearch.trim() ? (indexNeeded?'正在搜索…':'没有匹配的文档。') : '文档库为空，点击上方「新建」或「打开」开始。') + '</div>';
       return;
     }
     wrap.innerHTML = refs + docs.map(fileRowHTML).join('');
@@ -1083,12 +1186,94 @@
     return '<div class="' + cls + '"><textarea class="block-edit" data-edit-index="' + index + '" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="编辑 Markdown 区块">' + MTMD.escape(raw) + '</textarea></div>';
   }
 
-  function renderEditor() {
+  // One root element per parsed block. Keep unedited DOM (including decoded
+  // pictures, SVG and code) alive across editing, preview and settings changes.
+  var mounted = null;
+  function blockNode(html) {
+    var template = document.createElement('template');
+    template.innerHTML = html;
+    return template.content.firstElementChild;
+  }
+
+  function updateReadMode(host) {
+    if (mounted.preview === ui.mobilePreview) return;
+    mounted.preview = ui.mobilePreview;
+    host.querySelectorAll('.md-svg-edit').forEach(function (button) { button.hidden = ui.mobilePreview; });
+    host.querySelectorAll('.task-box').forEach(function (button) { button.tabIndex = ui.mobilePreview ? -1 : 0; });
+  }
+
+  function patchEditor(host, doc, blocks, ed) {
+    var view = mounted;
+    if (!view || view.id !== doc.id || !blocks.length || blocks.length !== view.blocks.length) return false;
+    if (ed && view.ed === ed && view.shell && view.shell.isConnected && view.blocks === blocks) return true;
+
+    // If parsing changed the structure or the image references, rebuild once
+    // so all lists, image bindings and indices are derived from the new text.
+    var changes = [];
+    if (view.blocks !== blocks) {
+      for (var i = 0; i < blocks.length; i++) {
+        var old = view.blocks[i], next = blocks[i];
+        if (old.type === next.type && old.raw === next.raw) continue;
+        if (changes.length >= 12 || /!\[|<img\b/i.test(old.raw) || /!\[|<img\b/i.test(next.raw)) return false;
+        changes.push(i);
+      }
+    }
+    if (view.ed) {
+      if (!view.shell || view.shell.parentNode !== host) return false;
+      if (view.ed.isNew) view.shell.remove();
+      else {
+        var saved = view.nodes[view.ed.index];
+        if (!saved) return false;
+        view.shell.replaceWith(saved);
+      }
+    }
+    for (var index of changes) {
+      var replacement = blockNode(MTMD.renderBlock(blocks[index], index, { readOnly: false }));
+      if (!replacement || view.nodes[index].parentNode !== host) return false;
+      view.nodes[index].replaceWith(replacement);
+      view.nodes[index] = replacement;
+    }
+    view.blocks = blocks;
+    view.ed = ed;
+    view.shell = null;
+    if (ed) {
+      var node = view.nodes[ed.index];
+      var shell = blockNode(editingShell(ed.isNew ? null : blocks[ed.index], ed.index));
+      if (ed.isNew) host.insertBefore(shell, node || null);
+      else if (node && node.parentNode === host) node.replaceWith(shell);
+      else return false;
+      view.shell = shell;
+    }
+    if (changes.length && ui.mobilePreview) view.preview = false;
+    updateReadMode(host);
+    return true;
+  }
+
+  function visibleBlock(index) {
+    if (!mounted) return null;
+    if (mounted.ed && !mounted.ed.isNew && mounted.ed.index === index) return mounted.shell;
+    return mounted.nodes[index];
+  }
+
+  // The rendered blocks are in document order. Only measure log2(n) positions.
+  function blockNear(top) {
+    var lo = 0, hi = mounted.nodes.length;
+    while (lo < hi) {
+      var mid = (lo + hi) >>> 1;
+      var node = visibleBlock(mid);
+      if (node && node.getBoundingClientRect().top <= top) lo = mid + 1;
+      else hi = mid;
+    }
+    return Math.max(0, lo - 1);
+  }
+
+  function renderEditor(force) {
     var doc = activeDoc();
     var host = $('#editor-doc');
     if (!host) return;
     var scroll = $('#editor-scroll');
     var keepScroll = scroll ? scroll.scrollTop : 0;
+    if (!doc || ui.sourceMode || force) mounted = null;
 
     if (!doc) {
       host.className = 'editor-doc';
@@ -1116,23 +1301,35 @@
     host.className = 'editor-doc' + (ui.mobilePreview ? ' is-preview' : '');
     var ed = ui.editing;
     var blocks = ui.blocks;
+    if (patchEditor(host, doc, blocks, ed)) return;
+    mounted = null;
     var html = '';
     for (var i = 0; i <= blocks.length; i += 1) {
       if (ed && ed.isNew && ed.index === i) html += editingShell(null, i);
       if (i < blocks.length) {
         if (ed && !ed.isNew && ed.index === i) html += editingShell(blocks[i], i);
-        else html += MTMD.renderBlock(blocks[i], i, { readOnly: !!ui.mobilePreview });
+        else html += MTMD.renderBlock(blocks[i], i, { readOnly: false });
       }
     }
     if (!blocks.length && !ed) {
       html = '<p class="md-p" data-block="0" data-empty-open="1"><span class="empty-hint">输入 Markdown，或点击这里开始写作…</span></p>';
     }
     MTFiles.fill(host, html, doc.id, showToast);
+    if (blocks.length) {
+      var nodes = Array.from(host.children);
+      var shell = ed ? nodes[ed.index] : null;
+      if (ed && ed.isNew) nodes.splice(ed.index, 1);
+      else if (ed) nodes[ed.index] = null;
+      if (nodes.length === blocks.length) {
+        mounted = { id: doc.id, blocks: blocks, nodes: nodes, ed: ed, shell: shell, preview: false };
+        updateReadMode(host);
+      }
+    }
     if (scroll) scroll.scrollTop = keepScroll;
   }
 
-  function makeSnippet(content) {
-    var blocks = MTMD.parseMarkdown(content);
+  function makeSnippet(content, parsed) {
+    var blocks = parsed || MTMD.parseMarkdown(content);
     var snippet = '';
     for (var i = 0; i < blocks.length && !snippet; i += 1) {
       var b = blocks[i];
@@ -1157,13 +1354,13 @@
     var docs = filterDocs(ui.mobileLibSearch);
     var refs = MTReader.rows(ui.mobileLibSearch);
     if (!refs && !docs.length) {
-      list.innerHTML = '<div class="mobile-empty">' + (ui.mobileLibSearch.trim() ? '没有找到匹配的文档。' : '文档库还是空的。点击右上角「新建」开始写作，或「导入」打开已有的 Markdown、PDF、DOCX 或 ZIP 文件。') + '</div>';
+      list.innerHTML = '<div class="mobile-empty">' + (ui.mobileLibSearch.trim() ? (indexNeeded?'正在搜索…':'没有找到匹配的文档。') : '文档库还是空的。点击右上角「新建」开始写作，或「导入」打开已有的 Markdown、PDF、DOCX 或 ZIP 文件。') + '</div>';
       return;
     }
     list.innerHTML = refs + docs.map(function (doc) {
       var active = doc.id === state.activeId;
-      var snippet = makeSnippet(doc.content);
-      var words = MTMD.countStats(doc.content).words;
+      var snippet = listInfo(doc).snippet;
+      var words = listInfo(doc).stats.words;
       return '<div class="mlib-row">' +
         '<button type="button" class="mlib-card' + (active ? ' is-active' : '') + '" data-open-doc="' + MTMD.escape(doc.id) + '">' +
         '<span class="mlib-icon">' + icon('fileText') + '</span>' +
@@ -1203,8 +1400,8 @@
       btn.classList.toggle('is-active', active);
       btn.setAttribute('aria-current', active ? 'page' : 'false');
     });
-    renderMobileLibraryList();
-    renderMobileSettings();
+    if (ui.mobileView === 'library') renderMobileLibraryList();
+    if (ui.mobileView === 'settings') renderMobileSettings();
     renderSaveIndicators();
   }
 
@@ -1983,6 +2180,8 @@
     var gutter = $('#source-gutter');
     if (!gutter) return;
     var count = Math.max(1, String(text).split('\n').length);
+    if (gutter.dataset.count === String(count)) return;
+    gutter.dataset.count = String(count);
     var lines = [];
     for (var i = 1; i <= count; i += 1) lines.push(i);
     gutter.textContent = lines.join('\n');
@@ -2010,7 +2209,7 @@
     ui.editingEl = null;
     ui.currentBlock = Math.min(index, Math.max(0, ui.blocks.length - 1));
     renderEditor();
-    var ta = $('#editor-doc .block-edit');
+    var ta = mounted?.shell?.firstElementChild || $('#editor-doc .block-edit');
     if (!ta) { ui.editing = null; return false; }
     ui.editingEl = ta;
     if (ui.editing.caret && ui.editing.caret.start !== undefined) {
@@ -2052,6 +2251,10 @@
     var idx = ui.editing.index;
     var isNew = ui.editing.isNew;
     var raw = ta.value.replace(/\r\n?/g, '\n');
+    if (activeDoc()?.content === cachedSource && (isNew ? !raw.trim() : ui.blocks[idx]?.raw === raw)) {
+      cancelEditingShell();
+      return;
+    }
     var raws = ui.blocks.map(function (b) { return b.raw; });
     if (isNew) {
       if (raw.trim()) raws.splice(Math.min(idx, raws.length), 0, raw);
@@ -2091,6 +2294,7 @@
     }
   }
 
+  var sourceRefreshTimer;
   function onSourceInput(ta) {
     var doc = activeDoc();
     if (!doc) return;
@@ -2098,15 +2302,21 @@
     if (val !== doc.content) {
       doc.content = val;
       doc.updatedAt = Date.now();
-      var oldSig = ui.headings.map(function (h) { return h.level + ':' + h.text; }).join('|');
-      refreshCache();
-      var newSig = ui.headings.map(function (h) { return h.level + ':' + h.text; }).join('|');
-      renderTitlebar();
-      if (oldSig !== newSig) renderSidebar();
-      renderSaveIndicators();
-      renderFindBar();
-      updateSourceGutter(val);
-      resizeSourceArea(ta);
+      clearTimeout(sourceRefreshTimer);
+      function refreshSource() {
+        if (ta !== sourceTextarea() || activeDoc()?.content !== val) return;
+        var oldSig = ui.headings.map(h => h.index + ':' + h.level + ':' + h.text).join('|');
+        refreshCache();
+        var newSig = ui.headings.map(h => h.index + ':' + h.level + ':' + h.text).join('|');
+        renderTitlebar();
+        if (oldSig !== newSig) renderSidebar();
+        renderSaveIndicators();
+        renderFindBar();
+        updateSourceGutter(val);
+        resizeSourceArea(ta);
+      }
+      if (val.length > 32000) sourceRefreshTimer = setTimeout(refreshSource, 140);
+      else refreshSource();
       dirtyCounter += 1;
       ui.saveState = 'dirty';
       renderSaveIndicators();
@@ -2443,7 +2653,7 @@
     if (ui.editing) commitEditing();
     ui.activeHeading = index;
     ui.currentBlock = Math.min(index, Math.max(0, ui.blocks.length - 1));
-    var el = document.getElementById('block-' + index);
+    var el = visibleBlock(index) || document.getElementById('block-' + index);
     var sc = $('#editor-scroll');
     if (el && sc) {
       var top = el.getBoundingClientRect().top - sc.getBoundingClientRect().top + sc.scrollTop - 24;
@@ -2462,43 +2672,28 @@
   }
 
   function updateActiveTocHighlight() {
-    $$('.toc-item').forEach(function (btn) {
-      var active = Number(btn.getAttribute('data-toc-index')) === ui.activeHeading;
-      btn.classList.toggle('is-active', active);
-      if (active) btn.setAttribute('aria-current', 'location'); else btn.removeAttribute('aria-current');
-    });
+    var previous = $('#sidebar-body .toc-item.is-active');
+    if (previous) { previous.classList.remove('is-active'); previous.removeAttribute('aria-current'); }
+    var next = $('#sidebar-body [data-toc-index="' + ui.activeHeading + '"]');
+    if (next) { next.classList.add('is-active'); next.setAttribute('aria-current', 'location'); }
   }
 
   function onEditorScroll() {
     if (scrollRaf) return;
     scrollRaf = requestAnimationFrame(function () {
       scrollRaf = 0;
-      if (ui.sourceMode || ui.mobilePreview || !activeDoc()) return;
-      var sc = $('#editor-scroll');
-      if (!sc) return;
-      var scTop = sc.getBoundingClientRect().top;
+      if (!mounted || ui.sourceMode || ui.mobilePreview || !activeDoc()) return;
+      var top = $('#editor-scroll').getBoundingClientRect().top;
       if (ui.headings.length) {
-        var active = ui.headings[0].index;
-        for (var i = 0; i < ui.headings.length; i += 1) {
-          var hel = document.getElementById('block-' + ui.headings[i].index);
-          if (!hel) continue;
-          if (hel.getBoundingClientRect().top - scTop <= 90) active = ui.headings[i].index;
-          else break;
+        var index = blockNear(top + 90), lo = 0, hi = ui.headings.length;
+        while (lo < hi) {
+          var mid = (lo + hi) >>> 1;
+          if (ui.headings[mid].index <= index) lo = mid + 1; else hi = mid;
         }
-        if (active !== ui.activeHeading) {
-          ui.activeHeading = active;
-          updateActiveTocHighlight();
-        }
+        var active = ui.headings[Math.max(0, lo - 1)].index;
+        if (active !== ui.activeHeading) {ui.activeHeading = active; updateActiveTocHighlight();}
       }
-      // Track the block nearest to the reading position for menu/toolbar formatting.
-      var current = 0;
-      for (var j = 0; j < ui.blocks.length; j += 1) {
-        var bel = document.getElementById('block-' + j);
-        if (!bel) continue;
-        if (bel.getBoundingClientRect().top - scTop <= 130) current = j;
-        else break;
-      }
-      if (!ui.editing) ui.currentBlock = current;
+      if (!ui.editing) ui.currentBlock = blockNear(top + 130);
     });
   }
 
@@ -2813,7 +3008,7 @@
       ui.editingEl = null;
       setDocMarkdown(md0, { render: true, history: true });
       // Move editing to the inserted block (its index in parsed blocks may differ, so locate by searching parsed raw).
-      var parsed = MTMD.parseMarkdown(md0);
+      var parsed = parseActive(md0);
       var targetIdx = -1;
       for (var pIdx = 0; pIdx < parsed.length; pIdx += 1) if (parsed[pIdx].raw === snippet) targetIdx = pIdx;
       if (targetIdx >= 0) startEditing(targetIdx, { caret: 0 });
@@ -3005,7 +3200,7 @@
 
   function refreshLibrary() {
     renderSidebar();
-    renderMobileLibraryList();
+    if (ui.mobileView === 'library') renderMobileLibraryList();
   }
 
   async function handleFileImport(e) {
@@ -3035,7 +3230,7 @@
       return;
     }
     if(docs.length>20){showToast('一次最多导入 20 篇文档，配图不计入数量');return;}
-    let imported=0,lastName='',missing=0,reader=null;
+    let imported=0,lastName='',missing=0,attached=0,reader=null;
     const problems=[];
     for(const entry of docs) {
       const file=entry.file;
@@ -3044,6 +3239,10 @@
           if(file.size>MTFiles.limit)throw Error('超过 128 MB');
           const header=await file.slice(0,1024).text();
           if(entry.kind==='pdf'?!header.includes('%PDF-'):!header.startsWith('PK'))throw Error('文件格式不匹配');
+          if(entry.group && docs.some(d=>d.group===entry.group && d.kind==='md')){
+            await MTFiles.storeFile(file,entry.kind);
+            continue;
+          }
           if(reader)await MTFiles.storeFile(reader.file,reader.kind);
           reader={file,kind:entry.kind,name:file.name};
           continue;
@@ -3054,11 +3253,12 @@
         if(text.length>2000000)throw Error('超出当前编辑器的 200 万字符上限');
         const parts=splitExt(file.name||'导入文档.md');
         const title=uniqueDocTitle(parts.base+parts.ext);
-        const refs=MTFiles.refs(text);
+        const refs=MTFiles.refs(text,parseActive(text));
         const doc=await createDocument({title,folder:'导入',content:text});
         imported++;lastName=title;
         if(refs.length){
-          const result=await MTFiles.bind(doc.id,refs,images,entry);
+          const result=await MTFiles.importImages(doc,refs,images,entry,state.docs);
+          attached+=result.added;
           missing+=result.missing.length;
         }
       }catch(err){problems.push('「'+file.name+'」'+err.message);}
@@ -3067,7 +3267,7 @@
       resetEditingFlags();resetHistory();dirtyCounter=savedCounter=0;ui.saveState='saved';
       ui.mobileView='editor';refreshCache();renderAll();$('#editor-scroll').scrollTop=0;saveViewState();
       showToast((imported>1?'已导入 '+imported+' 篇文档':'已导入「'+lastName+'」')+
-        (missing?'，还需补选 '+missing+' 张图片':''),3500);
+        (attached?' · 已载入 '+attached+' 张图片':'')+(missing?' · '+missing+' 张图片路径无法访问':''),3500);
     }
     if(problems.length)showToast(problems.join('，'),6500);
     if(reader){refreshLibrary();await MTReader.open(reader,refreshLibrary);}
@@ -3384,8 +3584,8 @@
         closeOverlays();
         window.MTPrint.open(doc.id, sanitizeFileName(splitExt(doc.title).base),
           composeMarkdownWithEditing(), function () { applyAction('system-print'); },
-          function () { if (activeDoc() === doc && !ui.editing && !ui.sourceMode) renderEditor(); },
-          state.settings.printDefaults, savePrintDefaults);
+          function () { if (activeDoc() === doc && !ui.editing && !ui.sourceMode) renderEditor(true); },
+          state.settings.printDefaults, savePrintDefaults, !ui.editing && cachedSource===doc.content ? ui.blocks : null);
         break;
       case 'system-print':
         if (ui.editing) commitEditing();
@@ -3619,7 +3819,10 @@
     if (key === 'F11') { e.preventDefault(); toggleFullscreen(); return; }
   }
 
+  var viewportWidth = window.innerWidth;
   function onWindowResize() {
+    if (window.innerWidth === viewportWidth) return;
+    viewportWidth = window.innerWidth;
     if (!isMobileViewport() && ui.mobileDrawerOpen) {
       ui.mobileDrawerOpen = false;
       applySidebarState();
@@ -3662,7 +3865,8 @@
     saveViewState();
     if (state.settings.autoSave) {
       try { if (ui.editing) syncEditingIntoDoc(); } catch (err) { /* ignore */ }
-      try { if (store && typeof store.commit === 'function') store.commit(); } catch (err) { /* best effort before pause */ }
+      if (dirtyCounter <= savedCounter && ui.saveState !== 'error') return;
+      try { if (store && store.kind!=='remote' && !window.AndroidBridge?.saveChanges) void store.commit().catch(()=>{}); } catch (err) { /* best effort before pause */ }
       void flushSave();
     }
   };

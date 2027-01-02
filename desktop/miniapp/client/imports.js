@@ -89,16 +89,20 @@
     try{str=decodeURIComponent(str);}catch{}
     return normalize(base+'/'+str);
   }
-  function refs(markdown) {
+  function refs(markdown, parsed) {
+    if(!/!\[|<img\b/i.test(markdown))return [];
+    const candidates=(parsed||MTMD.parseMarkdown(markdown)).filter(b=>
+      b.type!=='code' && b.type!=='math' && /!\[|<img\b/i.test(b.raw));
+    if(!candidates.length)return [];
     const tpl=document.createElement('template');
-    tpl.innerHTML=MTMD.renderBlocks(MTMD.parseMarkdown(markdown),{readOnly:true});
+    tpl.innerHTML=MTMD.renderBlocks(candidates,{readOnly:true});
     return [...new Set([...tpl.content.querySelectorAll('img[src]')].map(n=>n.getAttribute('src'))
       .filter(s=>s && !/^(?:https?:|data:|#)/i.test(s)))];
   }
-  async function zipData(file,docx=false) {
+  async function zipData(file,docx=false,buffer) {
     if(file.size>limit)throw Error('压缩文件超过 128 MB');
     await load('zip');
-    const archive=await JSZip.loadAsync(await file.arrayBuffer(),{createFolders:false});
+    const archive=await JSZip.loadAsync(buffer||await file.arrayBuffer(),{createFolders:false});
     const entries=Object.values(archive.files);
     if(entries.length>5000)throw Error('压缩包条目过多');
     let sum=0;
@@ -113,7 +117,7 @@
     const result=[];
     for(const file of files) {
       if(kind(file.name)!=='zip'){
-        result.push({file,path:normalize(file.webkitRelativePath||file.name),kind:kind(file.name),group:null});
+        result.push({file,selection:files.indexOf(file),path:normalize(file.webkitRelativePath||file.name),kind:kind(file.name),group:null});
         continue;
       }
       const entries=await zipData(file);
@@ -133,20 +137,28 @@
     return result;
   }
   const cache=new Map();
+  // Keep at most the active large image set. Avoid retaining multiple
+  // decoded strings for old illustrated documents after switching files.
+  function trimMedia(id,map) {
+    let bytes=0;
+    for(const url of map.values())bytes+=url.length;
+    if(bytes>8*MB && cache.has(id))for(const key of cache.keys())if(key!==id)cache.delete(key);
+  }
   async function media(id) {
     if(!cache.has(id)){
-      if(cache.size>3)cache.delete(cache.keys().next().value);
+      if(cache.size>=2)cache.delete(cache.keys().next().value);
       const pending=request('GET','media-'+id).then(bytes=>bytes?
         new Map(JSON.parse(new TextDecoder().decode(bytes))):new Map());
       cache.set(id,pending);
-      pending.catch(()=>cache.delete(id));
+      pending.then(map=>trimMedia(id,map),()=>cache.delete(id));
     }
     return cache.get(id);
   }
   async function saveMedia(id,map) {
     const info={id:'media-'+id,name:'images',kind:'media'};
     await request('PUT',info.id,info,new Blob([JSON.stringify(Array.from(map))]));
-    cache.set(id,Promise.resolve(map));
+    if(!cache.has(id)&&cache.size>=2)cache.delete(cache.keys().next().value);
+    cache.set(id,Promise.resolve(map));trimMedia(id,map);
   }
   function candidates(ref,entries,base,all) {
     const path=source(ref);
@@ -183,6 +195,113 @@
     if(added)await saveMedia(id,map);
     return {added,missing:paths.filter(k=>!map.has(k))};
   }
+  // Only use exact relative paths when resolving from an authorized directory.
+  // The filename-only fallback is reserved for explicitly selected images.
+  const folderKey='markdown-picture-directory';
+  const nativeFolders=typeof window.AndroidBridge?.pictureFolder==='function';
+  const folderSupported=nativeFolders||(!window.AndroidBridge&&('showDirectoryPicker' in window||'webkitdirectory' in document.createElement('input')));
+  const requests=new Map();
+  let counter=0;
+  window.__pictureResult=(key,index,chunk)=>{
+    const pending=requests.get(key);
+    if(!pending)return;
+    if(index===-1){
+      requests.delete(key);pending.finish(pending.urls);return;
+    }
+    if(index<0||index>=pending.paths.length)return;
+    if(index!==pending.index){pending.data=[];pending.index=index;}
+    if(chunk)pending.data.push(chunk);
+    else {
+      const {ref,path}=pending.paths[index];
+      pending.urls.set(ref,'data:image/'+mimes[extension(path)]+';base64,'+pending.data.join(''));
+      pending.data=[];
+    }
+  };
+  function relativePath(ref){
+    let path=ref.split(/[?#]/)[0];
+    try{path=decodeURIComponent(path);}catch{}
+    path=path.replace(/\\/g,'/');
+    if(path.startsWith('/')||/[:\x00-\x1f]/.test(path)||kind(path)!=='image')return '';
+    return path;
+  }
+  async function fromDirectory(paths,entry,ask) {
+    const urls=new Map();
+    if(nativeFolders){
+      const key=++counter;
+      return new Promise((finish,reject)=>{
+        requests.set(key,{urls,finish,paths});
+        try{window.AndroidBridge.pictureFolder(String(key),entry?.selection??-1,entry?.file.name||'',JSON.stringify(paths.map(p=>p.path)),ask);}
+        catch(e){requests.delete(key);reject(e);}
+      });
+    }
+    let dir;
+    if(ask){
+      if(!window.showDirectoryPicker)return urls;
+      dir=await window.showDirectoryPicker({id:'markdown-pictures',mode:'read'});
+    }else{
+      if(!entry||!window.showDirectoryPicker)return urls;
+      dir=await dbRequest('GET',folderKey);
+      if(!dir||await dir.queryPermission({mode:'read'})!=='granted')return urls;
+      // Browsers hide the parent path. Require a matching Markdown file
+      // in this folder before using any cached directory permission.
+      const md=await (await dir.getFileHandle(entry.file.name)).getFile();
+      if(md.size!==entry.file.size||await md.text()!==await entry.file.text())return urls;
+    }
+    for(const {path,ref} of paths){
+      const parts=path.split('/').filter(s=>s&&s!=='.');
+      if(parts.includes('..')||parts.length>32)continue;
+      try{
+        let parent=dir;
+        for(const part of parts.slice(0,-1))parent=await parent.getDirectoryHandle(part);
+        const file=await (await parent.getFileHandle(parts[parts.length-1])).getFile();
+        if(file.size<=32*MB)urls.set(ref,await MTPdf.dataUrl(new Blob([file],{type:'image/'+mimes[extension(path)]})));
+      }catch{}
+    }
+    if(ask&&urls.size)await dbRequest('PUT',folderKey,{info:{kind:'media'},bytes:dir}).catch(()=>{});
+    return urls;
+  }
+  async function autoImages(id,refs,entry,ask=false){
+    const paths=refs.map(ref=>({ref,path:relativePath(ref)})).filter(x=>x.path);
+    if(!paths.length||(!ask&&entry?.group)||!folderSupported)return 0;
+    const found=await fromDirectory(paths,entry,ask);
+    if(!found.size)return 0;
+    const map=new Map(await media(id));
+    let added=0;
+    for(const [ref,url] of found){
+      if(map.has(ref))continue;
+      const image=new Image();image.src=url;
+      try{await image.decode();}catch{continue;}
+      map.set(ref,url);added++;
+    }
+    if(added)await saveMedia(id,map);
+    return added;
+  }
+  async function importImages(doc,paths,images,entry,library){
+    const result=await bind(doc.id,paths,images,entry);
+    if(!result.missing.length)return result;
+    try{await autoImages(doc.id,result.missing,entry);}catch{/* revoked or inaccessible folder */}
+    const map=new Map(await media(doc.id));
+    let missing=paths.filter(path=>!map.has(path));
+    // Recover repeated imports of the same substantial text. Never look up
+    // fig1.png across unrelated documents or conflicting copies.
+    if(missing.length && !entry.group && !images.length && doc.content.length>256){
+      const stem=s=>s.replace(/\.[^.]+$/,'').replace(/(?: \d+| \(\d+\))$/,'');
+      const copies=library.filter(d=>d.id!==doc.id && d.content===doc.content && stem(d.title)===stem(doc.title));
+      const known=new Map();
+      for(const copy of copies){
+        const other=await media(copy.id);
+        for(const ref of missing){
+          const url=other.get(ref);
+          if(url)known.set(ref,known.has(ref)&&known.get(ref)!==url?null:url);
+        }
+      }
+      for(const [ref,url] of known)if(url)map.set(ref,url);
+      if(paths.length-missing.length<map.size)await saveMedia(doc.id,map);
+      missing=missing.filter(path=>!map.has(path));
+    }
+    return {added:paths.length-missing.length,missing};
+  }
+
   async function duplicate(from,to){
     const entries=await media(from);
     if(entries.size)await saveMedia(to,new Map(entries));
@@ -206,7 +325,7 @@
         if(map.has(ref)||/^https?:/i.test(ref)){img.src=map.get(ref)||ref;continue;}
         const label=document.createElement('button');
         label.className='mt-unlinked';label.type='button';
-        label.textContent='补选图片 · '+(source(ref).split('/').pop()||img.alt);
+        label.textContent='图片未载入 · '+(source(ref).split('/').pop()||img.alt);
         label.title='可多选原图或选择图片 ZIP';
         label.onclick=e=>{e.preventDefault();e.stopPropagation();choose(absent)};
         img._label=label;img.replaceWith(label);
@@ -214,35 +333,57 @@
       if(!absent.length||!host.querySelector('.mt-unlinked'))return;
       const note=document.createElement('div');note.className='mt-image-note';
       const hint=document.createElement('span');
-      hint.textContent='缺少 '+absent.length+' 张图片。可一次多选原图或 ZIP，补齐后保存在本机。';
-      const btn=document.createElement('button');btn.textContent='补选图片';btn.type='button';
-      btn.onclick=e=>{e.stopPropagation();choose(absent);};
+      const canLink=folderSupported&&absent.some(relativePath);
+      hint.textContent=canLink?'有 '+absent.length+' 张外部图片。首次关联文档所在的文件夹，以后只选 Markdown 即可。':'文档引用了 '+absent.length+' 张外部图片，请使用含图版或带图 ZIP。';
+      const btn=document.createElement('button');btn.textContent=canLink?'关联文件夹':'补选图片';btn.type='button';
       note.append(hint,btn);
+      btn.onclick=async e=>{
+        e.stopPropagation();
+        if(!canLink){choose(absent);return;}
+        if(!nativeFolders&&!window.showDirectoryPicker){choose(absent,true);return;}
+        btn.disabled=true;
+        try{
+          const added=await autoImages(id,absent,null,true);
+          if(added)await restore(added);
+          else hint.textContent='未读取到配图。请选择包含原 Markdown 和配图的文件夹。';
+        }catch(err){
+          if(err.name==='SecurityError'&&!nativeFolders)choose(absent,true);
+          else if(err.name!=='AbortError')notify('无法读取该文件夹');
+        }finally{btn.disabled=false;}
+      };
+      if(canLink){
+        const manual=document.createElement('button');manual.type='button';manual.textContent='选图或 ZIP';
+        manual.onclick=e=>{e.stopPropagation();choose(absent);};note.append(manual);
+      }
+      async function restore(added){
+        const stored=await media(id);
+        for(const {img,ref} of list){
+          const target=img._label;
+          if(target?.isConnected && stored.has(ref)){img.src=stored.get(ref);target.replaceWith(img);}
+        }
+        const remaining=absent.filter(p=>!stored.has(p));
+        if(!remaining.length)note.remove();
+        else hint.textContent='仍有 '+remaining.length+' 张图片未载入';
+        notify('已保存 '+added+' 张图片');
+      }
       note.addEventListener('click',e=>e.stopPropagation());host.prepend(note);
-      function choose(paths) {
+      function choose(paths,folder=false) {
         const input=document.createElement('input');
-        input.type='file';input.multiple=true;input.accept='image/*,.zip,application/zip';
+        input.type='file';input.multiple=true;
+        if(folder)input.webkitdirectory=true;else input.accept='image/*,.zip,application/zip';
         input.onchange=async()=>{
           try{
             if(!input.files.length)return;
             const before=await media(id);
-            const {added}=await bind(id,paths.filter(path=>!before.has(path)),await unpack(input.files));
+            const {added}=await bind(id,paths.filter(path=>!before.has(path)),await unpack([...input.files].filter(f=>!folder||kind(f.name)==='image')));
             if(!added)throw Error('未匹配到图片，请核对文件名和路径');
-            const stored=await media(id);
-            for(const {img,ref} of list){
-              const target=img._label;
-              if(target?.isConnected && stored.has(ref)){img.src=stored.get(ref);target.replaceWith(img);}
-            }
-            const remaining=absent.filter(p=>!stored.has(p));
-            if(!remaining.length)note.remove();
-            else hint.textContent='还缺 '+remaining.length+' 张图片 · '+remaining.map(p=>source(p).split('/').pop()).join('、');
-            notify('已保存 '+added+' 张图片');
+            await restore(added);
           }catch(err){notify(err.message||'补图失败');}
         };
         input.click();
       }
     }).catch(()=>notify('无法读取本机图片库'));
   }
-  window.MTFiles={init,library,storeFile,remove,load,zipData,media,bind,duplicate,fill,refs,unpack,
+  window.MTFiles={init,library,storeFile,remove,load,zipData,media,bind,importImages,duplicate,fill,refs,unpack,
     read:id=>request('GET',id),limit};
 })();

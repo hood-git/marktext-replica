@@ -35,7 +35,22 @@ const px = mm=>Math.round(mm*WIDTH/210);
 
 // Inspect a small white-backed raster only to find exterior whitespace.
 // The full SVG stays in the document and is clipped at final print resolution.
+const measuredSVG=new Map();
+let svgBytes=0;
 function analyse(img) {
+  const key=img.src;
+  if(!/^data:image\/svg/i.test(key))return {svg:false,aspect:img.naturalWidth/img.naturalHeight||1,label:0,count:0,x:0,y:0,w:1,h:1};
+  if(measuredSVG.has(key))return measuredSVG.get(key);
+  const info=inspectSVG(img);
+  if(key.length<250000){
+    while(svgBytes+key.length>2500000||measuredSVG.size>=200){
+      const old=measuredSVG.keys().next().value;svgBytes-=old.length;measuredSVG.delete(old);
+    }
+    measuredSVG.set(key,info);svgBytes+=key.length;
+  }
+  return info;
+}
+function inspectSVG(img) {
   const box=img.getBoundingClientRect();
   let aspect=img.naturalWidth/img.naturalHeight || box.width/box.height || 1;
   let label=0, count=0;
@@ -219,8 +234,9 @@ function bands(section,capacity) {
   }
   for(const head of [...section.querySelectorAll('.md-h,.md-code-head,thead')].reverse()) {
     const r=head.getBoundingClientRect(),start=r.top-origin;
-    const i=blocks.findIndex(b=>b[1]>start+.1);
-    if(i<0) continue;
+    let i=0,hi=blocks.length;
+    while(i<hi){const mid=(i+hi)>>>1;if(blocks[mid][1]<=start+.1)i=mid+1;else hi=mid;}
+    if(i===blocks.length)continue;
     let j=i+1;
     while(j<blocks.length && blocks[j][0]<r.bottom-origin-.1) j++;
     if(j<blocks.length && blocks[j][1]-blocks[i][0]<capacity-1) {
@@ -299,16 +315,18 @@ function arrange(root,o) {
   return {pages,slices,margin};
 }
 function fit(root) {
+  // Separate layout reads from writes to avoid reflow after every formula.
+  const shrink=[];
   for(const n of root.querySelectorAll('.math-block-inner,.math-inline,table')) {
     let parent=n.parentElement;
     while(parent!==root && getComputedStyle(parent).display==='inline')parent=parent.parentElement;
     const available=parent.clientWidth;
     const needed=Math.max(n.scrollWidth,n.getBoundingClientRect().width);
-    if(available && needed>available+.1) {
-      n.style.fontSize=parseFloat(getComputedStyle(n).fontSize)*Math.max(1,available-6)/(needed+12)+'px';
-      if(n.getBoundingClientRect().width>available) n.style.zoom=String(Math.max(1,available-4)/(n.getBoundingClientRect().width+6));
-    }
+    if(available && needed>available+.1)shrink.push({n,available,font:parseFloat(getComputedStyle(n).fontSize)*Math.max(1,available-6)/(needed+12)});
   }
+  for(const item of shrink)item.n.style.fontSize=item.font+'px';
+  for(const item of shrink)item.width=item.n.getBoundingClientRect().width;
+  for(const {n,width,available} of shrink)if(width>available)n.style.zoom=String(Math.max(1,available-4)/(width+6));
 }
 function layout(base,meta,o) {
   const {full,col}=geometry(o);
@@ -347,8 +365,12 @@ function calibration(base,metadata,o) {
   root.dataset.theme='light';
   const style=typeStyle(o);root.style.cssText=style+';width:'+full+'px';
   root.setAttribute('aria-hidden','true');
-  const body=[...base.querySelectorAll('p,.md-quote,.md-li-text')].filter(p=>!p.querySelector('img,.math-inline'))
-    .sort((a,b)=>(/[一-龥]/.test(b.textContent)-/[一-龥]/.test(a.textContent))*1000000+b.textContent.length-a.textContent.length)[0];
+  let body,best=-1;
+  for(const p of base.querySelectorAll('p,.md-quote,.md-li-text')){
+    if(p.querySelector('img,.math-inline'))continue;
+    const text=p.textContent,score=(/[一-龥]/.test(text)?1000000:0)+text.length;
+    if(score>best){body=p;best=score;}
+  }
   const sample=body?.textContent.trim().slice(0,105) || base.textContent.trim().slice(0,80);
   const math=base.querySelector('.md-math-block' ) || base.querySelector('.math-inline');
   const code=base.querySelector('pre code,pre');
@@ -447,10 +469,10 @@ async function remote(url,signal) {
     } finally {cvs.width=cvs.height=0;}
   } finally {clearTimeout(timer);signal.removeEventListener('abort',stop);}
 }
-async function snapshot(id,markdown,signal,status) {
+async function snapshot(id,markdown,signal,status,parsed) {
   const stored=await MTFiles.media(id);
   const template=document.createElement('template');
-  const blocks=MTMD.parseMarkdown(markdown);
+  const blocks=parsed||MTMD.parseMarkdown(markdown);
   const base=element('div',''),meta=new Map(),missing=new Set();
   for(let i=0;i<blocks.length;i+=150) {
     signal.throwIfAborted();
@@ -539,7 +561,7 @@ const markup=
   '<button data-do="native">矢量打印 / 另存为 PDF</button><button data-do="system">打开原有系统打印</button></section></div>'+
   '<footer><span role="status"></span><button data-do="save">保存为默认设置</button><button data-do="trial">试打印一页</button><button data-do="export">导出 PDF</button></footer>';
 
-async function open(id,name,markdown,system,onpictures,defaults,saveDefaults) {
+async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,parsed) {
   if(active)return;
   const d=element('dialog','mt-print');d.setAttribute('aria-label','PDF 打印排版');
   d.innerHTML=markup;document.body.append(d);
@@ -619,7 +641,7 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults) {
     $('.mt-files').hidden=true;
     try{
       status('准备全文…');await pause();
-      ({base,meta,missing}=await snapshot(id,markdown,signal,status));
+      ({base,meta,missing}=await snapshot(id,markdown,signal,status,parsed));
       signal.throwIfAborted();
       if(missing.size) {
         $('.mt-files p').textContent='有 '+missing.size+' 个图片来源未能读取。请补选原图后导出，图片会随文档保存在本机。'+[...missing].map(p=>nameOf(p).slice(0,72)).join('、');
@@ -627,6 +649,7 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults) {
       }
       await document.fonts.ready;signal.throwIfAborted();
       original=layout(base,meta,settings('original'));
+      await pause();signal.throwIfAborted();
       await preview(++generation,true);
     }catch(e){error(e);}
   }

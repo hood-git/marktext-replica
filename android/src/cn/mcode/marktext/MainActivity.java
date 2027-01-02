@@ -43,6 +43,8 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> filePathCallback;
     private String pendingExportContent;
     private UpdateManager updateManager;
+    private PictureFolder pictureFolder;
+    private StateWriter stateWriter;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -72,6 +74,8 @@ public class MainActivity extends Activity {
             settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         }
 
+        stateWriter = new StateWriter(new File(getFilesDir(), STATE_FILE), webView);
+        pictureFolder = new PictureFolder(this, webView);
         webView.addJavascriptInterface(new Bridge(), "AndroidBridge");
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -127,41 +131,6 @@ public class MainActivity extends Activity {
             startActivity(intent);
         } catch (Exception e) {
             Toast.makeText(this, "无法打开链接", Toast.LENGTH_SHORT).show();
-        }
-    }
-
-    private String readStateFile() {
-        File file = new File(getFilesDir(), STATE_FILE);
-        if (!file.exists()) return "";
-        try (FileInputStream in = new FileInputStream(file)) {
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buffer = new byte[8192];
-            int count;
-            while ((count = in.read(buffer)) > 0) out.write(buffer, 0, count);
-            return new String(out.toByteArray(), StandardCharsets.UTF_8);
-        } catch (Exception e) {
-            return "";
-        }
-    }
-
-    private synchronized void writeStateFile(String json) {
-        File dir = getFilesDir();
-        File target = new File(dir, STATE_FILE);
-        File tmp = new File(dir, STATE_FILE + ".tmp");
-        try (FileOutputStream out = new FileOutputStream(tmp)) {
-            out.write(json.getBytes(StandardCharsets.UTF_8));
-            out.flush();
-            out.getFD().sync();
-        } catch (Exception e) {
-            throw new IllegalStateException("state_write_failed", e);
-        }
-        if (!tmp.renameTo(target)) {
-            if (target.exists() && !target.delete()) {
-                throw new IllegalStateException("state_replace_failed");
-            }
-            if (!tmp.renameTo(target)) {
-                throw new IllegalStateException("state_rename_failed");
-            }
         }
     }
 
@@ -339,8 +308,11 @@ public class MainActivity extends Activity {
                     results = new Uri[] { data.getData() };
                 }
             }
+            pictureFolder.selected(results);
             filePathCallback.onReceiveValue(results);
             filePathCallback = null;
+        } else if (requestCode == PictureFolder.PICK) {
+            pictureFolder.result(resultCode == RESULT_OK && data != null ? data.getData() : null);
         } else if (requestCode == REQ_PDF) {
             finishPdf(resultCode, data);
         } else if (requestCode == REQ_EXPORT) {
@@ -379,6 +351,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (pictureFolder != null) pictureFolder.close();
+        if (stateWriter != null) stateWriter.close();
         discardPdf();
         if (updateManager != null) {
             updateManager.shutdown();
@@ -398,13 +372,18 @@ public class MainActivity extends Activity {
 
     private class Bridge {
         @JavascriptInterface
-        public String loadState() {
-            return readStateFile();
+        public void pictureFolder(String key, int index, String name, String paths, boolean ask) {
+            MainActivity.this.pictureFolder.request(key, index, name, paths, ask);
         }
 
         @JavascriptInterface
-        public void saveState(String json) {
-            writeStateFile(json == null ? "" : json);
+        public String loadState() {
+            return stateWriter.read();
+        }
+
+        @JavascriptInterface
+        public void saveChanges(String key, String info, String data) {
+            stateWriter.save(key, info, data);
         }
 
         @JavascriptInterface

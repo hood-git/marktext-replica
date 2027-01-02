@@ -86,8 +86,8 @@ $baseApk = Join-Path $buildDir 'base.apk'
   --java (Join-Path $buildDir 'gen') `
   --min-sdk-version 26 `
   --target-sdk-version 34 `
-  --version-code 3 `
-  --version-name 1.2.0 `
+  --version-code 4 `
+  --version-name 1.2.1 `
   --auto-add-overlay
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed ($LASTEXITCODE)" }
 

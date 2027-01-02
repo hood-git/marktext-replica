@@ -694,7 +694,7 @@
 
   /* ---------------- SVG fenced block rendering ---------------- */
 
-  var svgCache = new Map();
+  var svgCache = new Map(), svgCost = 0;
 
   function svgDataFor(code) {
     var source = String(code || '');
@@ -759,7 +759,15 @@
         result = null;
       }
     }
-    svgCache.set(source, result);
+    var cost=source.length+(result?.src.length||0);
+    if(cost<=500000){
+      while(svgCache.size>=180||svgCost+cost>3000000){
+        var oldest=svgCache.keys().next().value;
+        svgCost-=oldest.length+(svgCache.get(oldest)?.src.length||0);
+        svgCache.delete(oldest);
+      }
+      svgCache.set(source, result);svgCost+=cost;
+    }
     return result;
   }
 
@@ -884,8 +892,8 @@
     return lines.join('\n');
   }
 
-  function toPlainText(markdown) {
-    var blocks = parseMarkdown(markdown);
+  function toPlainText(markdown, parsed) {
+    var blocks = parsed || parseMarkdown(markdown);
     var parts = [];
     blocks.forEach(function (b) {
       if (b.type === 'heading' || b.type === 'paragraph') parts.push(plainInlineText(b.text));
@@ -911,16 +919,17 @@
       .trim();
   }
 
-  function countStats(markdown) {
-    var plain = toPlainText(markdown);
-    var cjk = plain.match(/[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/g) || [];
-    var latin = plain.replace(/[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/g, ' ').match(/[A-Za-z0-9\u00C0-\u024F]+(?:['’.-][A-Za-z0-9\u00C0-\u024F]+)*/g) || [];
+  function countStats(markdown, parsed, preview) {
+    var blocks = parsed || parseMarkdown(markdown);
+    var plain = toPlainText(markdown, blocks);
+    if (preview) preview.search = plain.slice(0, 500).toLowerCase();
+    var cjk = plain.length - plain.replace(/[\u3400-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]/g, '').length;
+    var latin = plain.match(/[A-Za-z0-9\u00C0-\u024F]+(?:['’.-][A-Za-z0-9\u00C0-\u024F]+)*/g) || [];
     var chars = plain.replace(/\s+/g, '').length;
     var charsWithSpaces = plain.replace(/\n+/g, ' ').replace(/[ \t]+/g, ' ').trim().length;
-    var blocks = parseMarkdown(markdown);
     var paragraphs = blocks.filter(function (b) { return b.type !== 'hr'; }).length;
     return {
-      words: cjk.length + latin.length,
+      words: cjk + latin.length,
       characters: chars,
       charactersWithSpaces: charsWithSpaces,
       paragraphs: paragraphs

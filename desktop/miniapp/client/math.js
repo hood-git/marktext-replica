@@ -478,8 +478,24 @@
     }
   };
 
+  // Cache final fragments, never parser instances. Bound retained markup for
+  // documents with thousands of different expressions.
+  var expressions=new Map(), retained=0;
+  function renderTex(source) {
+    if(typeof source!=='string'||source.length>4096)return Parser.render(source);
+    if(expressions.has(source))return expressions.get(source);
+    var html=Parser.render(source);
+    if(html.length<40000){
+      while(retained+html.length>700000||expressions.size>=512){
+        var first=expressions.keys().next().value;
+        retained-=expressions.get(first).length;expressions.delete(first);
+      }
+      expressions.set(source,html);retained+=html.length;
+    }
+    return html;
+  }
   global.MTMath = {
-    renderTex: Parser.render,
+    renderTex: renderTex,
     escape: esc
   };
 })(typeof window !== 'undefined' ? window : globalThis);

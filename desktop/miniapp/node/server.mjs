@@ -605,9 +605,11 @@ export async function start(context) {
 
   function mutate(mutator) {
     const run = opChain.then(async () => {
-      const draft = structuredClone(state);
+      const draft = { ...state, docs: state.docs.slice() };
+      // Document strings and settings are immutable between transactions.
+      // The editor replaces only the row it modifies.
       const result = mutator(draft);
-      await atomicWrite(stateFile, JSON.stringify(draft, null, 2));
+      await atomicWrite(stateFile, JSON.stringify(draft));
       state = draft;
       return result;
     });
@@ -631,11 +633,15 @@ export async function start(context) {
       try {
         const info = await stat(filePath);
         if (!info.isFile()) continue;
+        const etag = 'W/"' + info.size + '-' + info.mtimeMs + '-' + currentDesktopVersion() + '"';
+        if (extname(filePath) !== '.html' && response.req?.headers['if-none-match'] === etag) {
+          response.writeHead(304, { etag, 'cache-control':'no-cache' });response.end();return true;
+        }
         const data = await readFile(filePath);
         const type = MIME[extname(filePath).toLowerCase()] || 'application/octet-stream';
         response.writeHead(200, {
           'content-type': type,
-          'content-length': data.length,
+          'content-length': data.length, etag,
           'cache-control': extname(filePath) === '.html' ? 'no-store' : 'no-cache',
           'x-content-type-options': 'nosniff',
           'referrer-policy': 'no-referrer'
@@ -856,7 +862,8 @@ export async function start(context) {
           return json(response, 400, { error: 'invalid_doc_fields' });
         }
         const saved = await mutate((draft) => {
-          const target = draft.docs.find((d) => d.id === id);
+          const index = draft.docs.findIndex((d) => d.id === id);
+          const target = index < 0 ? null : (draft.docs[index] = { ...draft.docs[index] });
           if (!target) return null;
           if (hasTitle) target.title = title || '未命名.md';
           if (hasFolder) target.folder = folder || '我的文档';

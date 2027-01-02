@@ -121,22 +121,31 @@ function fileWriter(name, bridge) {
     if (!result.ok) throw new Error(result.error || '无法写入下载文件');
     return result;
   }
+  const pending=bridge?new Uint8Array(192*1024):null;
+  let used=0;
+  function flush(){
+    if(!used)return;
+    let raw='';
+    for(let j=0;j<used;j+=8192)raw+=String.fromCharCode(...pending.subarray(j,Math.min(used,j+8192)));
+    send('append',btoa(raw));used=0;
+  }
   function write(chunk) {
     const bytes = typeof chunk === 'string' ? enc.encode(chunk) : chunk;
     length += bytes.length;
     if (!bridge) { parts.push(bytes.length>65536 ? new Blob([bytes]) : bytes); return; }
     if (!started) { send('begin',name); started = true; }
-    for (let i=0; i<bytes.length; i+=192*1024) {
-      let raw = '';
-      const limit = Math.min(bytes.length,i+192*1024);
-      for (let j=i; j<limit; j+=8192) raw += String.fromCharCode(...bytes.subarray(j,Math.min(limit,j+8192)));
-      send('append',btoa(raw));
+    for(let offset=0;offset<bytes.length;){
+      const n=Math.min(pending.length-used,bytes.length-offset);
+      pending.set(bytes.subarray(offset,offset+n),used);
+      used+=n;offset+=n;
+      if(used===pending.length)flush();
     }
   }
   return {
     write, get length() { return length; },
     finish() {
       if (bridge) {
+        flush();
         const result = send('finish',name);
         started = false;
         return '请选择 PDF 保存位置';
@@ -154,6 +163,18 @@ function fileWriter(name, bridge) {
   };
 }
 
+// Compress only the selectable text stream. Keep the original JPEG bytes,
+// canvas resolution and every Unicode mapping intact on both platforms.
+async function textStream(bytes) {
+  if(bytes.length>2048 && typeof CompressionStream==='function'){
+    try{
+      const stream=new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate'));
+      const packed=new Uint8Array(await new Response(stream).arrayBuffer());
+      if(packed.length<bytes.length)return ['/Filter /FlateDecode',packed];
+    }catch{}
+  }
+  return ['',bytes];
+}
 function pdfWriter(file) {
   const offsets = [0];
   const { write } = file;
@@ -173,11 +194,11 @@ function pdfWriter(file) {
       obj('/Type /Catalog /Pages 2 0 R');
       obj('/Type /Pages /Count '+count+' /Kids ['+Array.from({length:count},(_,i)=>(3+i*3)+' 0 R').join(' ')+']');
     },
-    page(bytes, canvas) {
+    async page(bytes, canvas) {
       const n = offsets.length;
       obj('/Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font '+fontId+' 0 R /XObject << /I '+(n+1)+' 0 R >> >> /Contents '+(n+2)+' 0 R');
       obj('/Type /XObject /Subtype /Image /Width '+canvas.width+' /Height '+canvas.height+' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode',bytes);
-      obj('',enc.encode('q 595.28 0 0 841.89 0 0 cm /I Do Q\nBT 3 Tr\n'+layer.groups[(n-3)/3].join('\n')+'\nET'));
+      obj(...await textStream(enc.encode('q 595.28 0 0 841.89 0 0 cm /I Do Q\nBT 3 Tr\n'+layer.groups[(n-3)/3].join('\n')+'\nET')));
     },
     finish() {
       layer.fonts(obj,fontId);
@@ -248,9 +269,10 @@ async function save(plan,name,signal,status) {
       if (!blob) throw Error('无法编码第 '+(i+1)+' 页');
       const bytes=new Uint8Array(await blob.arrayBuffer());
       signal.throwIfAborted();
-      writer.page(bytes,canvas);
+      await writer.page(bytes,canvas);
       index.groups[i]=null;
     }
+    signal.throwIfAborted();
     return writer.finish();
   } finally {
     canvas.width=canvas.height=0;

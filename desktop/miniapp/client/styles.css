@@ -3535,6 +3535,8 @@ mark {
 .mobile-lib-list .reader-item {border-bottom:1px solid var(--border);padding:10px 4px;font-size:15px}
 .mobile-lib-list .reader-item button {min-height:42px}
 .mt-image-note {background:var(--accent-soft);padding:10px 12px;margin:8px 0 16px;border-radius:7px;justify-content:space-between;font-size:13px}
+.mt-image-note {flex-wrap:wrap;justify-content:flex-start;gap:2px 12px}
+.mt-image-note span {flex:1 1 240px}
 .mt-image-note button {flex:none;color:var(--accent-strong);font-weight:600;padding:8px 4px}
 button.mt-unlinked {max-width:100%;white-space:normal;overflow-wrap:anywhere;padding:6px 10px;border:1px dashed var(--border-strong);border-radius:5px;color:var(--accent-strong)}
 .mt-reader,.reader-confirm {padding:0;border:none;border-radius:12px;color:var(--text-strong);background:var(--bg-elev);box-shadow:0 16px 70px #0003;margin:auto}
