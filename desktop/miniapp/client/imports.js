@@ -276,6 +276,114 @@
     if(added)await saveMedia(id,map);
     return added;
   }
+
+  // Only match a portable copy when all text outside image URLs is identical.
+  // Omit code fences and math. Ambiguous syntax is left unchanged.
+  function slots(text,allowed){
+    const list=[];
+    let cursor=0;
+    for(const block of MTMD.parseMarkdown(text)){
+      const pos=text.indexOf(block.raw,cursor);
+      if(pos<0)return [];
+      cursor=pos+block.raw.length;
+      if(block.type==='code'||block.type==='math'||!block.raw.includes('!['))continue;
+      const re=/!\[(?:\\[^\n]|[^\]\\\n])*\]\(\s*([^\s()]+)(?=\s*(?:\)|["']))/g;
+      let match;
+      while((match=re.exec(block.raw))){
+        if(!allowed.has(match[1])||block.raw[match.index-1]==='\\')continue;
+        const line=block.raw.slice(block.raw.lastIndexOf('\n',match.index)+1,match.index);
+        if(line.includes(String.fromCharCode(96)))continue;
+        const end=pos+re.lastIndex;
+        list.push({ref:match[1],start:end-match[1].length,end});
+      }
+    }
+    return list;
+  }
+
+  function pair(text,list,portable){
+    if(!list.length||text.length>=portable.length||!portable.includes('data:image/'))return;
+    let x=0,y=0;
+    const found=new Map();
+    for(const {ref,start,end} of list){
+      if(!portable.startsWith(text.slice(x,start),y))return;
+      y+=start-x;x=end;
+      if(portable.startsWith(ref,y)){y+=ref.length;continue;}
+      const re=/data:image\/(?:png|jpe?g|gif|webp|svg\+xml);base64,[A-Za-z0-9+/]+=*/iy;
+      re.lastIndex=y;
+      const m=re.exec(portable);
+      if(!m||!relativePath(ref)||(found.has(ref)&&found.get(ref)!==m[0]))return;
+      y=re.lastIndex;found.set(ref,m[0]);
+    }
+    if(found.size&&text.slice(x).trimEnd()===portable.slice(y).trimEnd())return found;
+  }
+  async function storePairs(doc,paths,found){
+    const map=new Map(await media(doc.id));
+    let added=0;
+    for(const [ref,url] of found){
+      if(!url||map.has(ref))continue;
+      const image=new Image();image.src=url;
+      try{await image.decode();}catch{return;}
+      map.set(ref,url);added++;
+    }
+    if(!added)return;
+    await saveMedia(doc.id,map);
+    return {doc,added,missing:paths.filter(p=>!map.has(p))};
+  }
+  async function repairExisting(text,library){
+    const candidates=[];
+    for(const doc of library){
+      const old=doc.content;
+      if(old.length>=text.length||!old.includes('![')||!text.startsWith(old.slice(0,old.indexOf('!['))))continue;
+      const paths=refs(old);
+      if(!paths.length)continue;
+      const found=pair(old,slots(old,new Set(paths)),text);
+      if(!found)continue;
+      const current=await media(doc.id);
+      if([...found].some(([k,v])=>current.has(k)&&current.get(k)!==v))return;
+      if([...found.keys()].some(k=>!current.has(k)))candidates.push({doc,paths,found});
+    }
+    if(!candidates.length)return;
+    // Duplicate text-only imports can all safely receive the same matches.
+    if(candidates.some(c=>c.doc.content!==candidates[0].doc.content))return;
+    let result;
+    for(const {doc,paths,found} of candidates){
+      const saved=await storePairs(doc,paths,found);
+      if(!saved)return;
+      if(!result)result=saved;
+    }
+    return result;
+  }
+  async function recoverPortable(doc,missing,library){
+    const copies=library.filter(d=>d.id!==doc.id&&d.content.length>doc.content.length&&d.content.includes('data:image/'));
+    if(!copies.length)return;
+    const list=slots(doc.content,new Set(refs(doc.content))),found=new Map();
+    for(const copy of copies){
+      const urls=pair(doc.content,list,copy.content);
+      if(!urls)continue;
+      for(const [ref,url] of urls)if(missing.includes(ref)){
+        found.set(ref,found.has(ref)&&found.get(ref)!==url?null:url);
+      }
+    }
+    return storePairs(doc,missing,found);
+  }
+
+  async function portableMarkdown(doc){
+    const text=doc.content,paths=refs(text);
+    if(!paths.length)return text;
+    const stored=await media(doc.id);
+    if(paths.some(p=>!stored.has(p)))throw Error('仍有图片缺失，请先导入带图 ZIP 或含图文档');
+    let result='',cursor=0;
+    for(const {ref,start,end} of slots(text,new Set(paths))){
+      result+=text.slice(cursor,start)+stored.get(ref);
+      cursor=end;
+      if(result.length>2000000)throw Error('含图文档超过 200 万字符');
+    }
+    result+=text.slice(cursor);
+    if(result.length>2000000)throw Error('含图文档超过 200 万字符');
+    if(refs(result).length)throw Error('有图片无法安全内嵌，请使用普通 Markdown 导出并保留配图');
+    return result;
+  }
+
   async function importImages(doc,paths,images,entry,library){
     const result=await bind(doc.id,paths,images,entry);
     if(!result.missing.length)return result;
@@ -298,6 +406,10 @@
       for(const [ref,url] of known)if(url)map.set(ref,url);
       if(paths.length-missing.length<map.size)await saveMedia(doc.id,map);
       missing=missing.filter(path=>!map.has(path));
+    }
+    if(missing.length&&!entry.group){
+      const repaired=await recoverPortable(doc,missing,library);
+      if(repaired)missing=repaired.missing;
     }
     return {added:paths.length-missing.length,missing};
   }
@@ -334,7 +446,7 @@
       const note=document.createElement('div');note.className='mt-image-note';
       const hint=document.createElement('span');
       const canLink=folderSupported&&absent.some(relativePath);
-      hint.textContent=canLink?'有 '+absent.length+' 张外部图片。首次关联文档所在的文件夹，以后只选 Markdown 即可。':'文档引用了 '+absent.length+' 张外部图片，请使用含图版或带图 ZIP。';
+      hint.textContent='缺少 '+absent.length+' 张外部图片。可直接导入含图版 .md 或原始 ZIP。';
       const btn=document.createElement('button');btn.textContent=canLink?'关联文件夹':'补选图片';btn.type='button';
       note.append(hint,btn);
       btn.onclick=async e=>{
@@ -384,6 +496,6 @@
       }
     }).catch(()=>notify('无法读取本机图片库'));
   }
-  window.MTFiles={init,library,storeFile,remove,load,zipData,media,bind,importImages,duplicate,fill,refs,unpack,
+  window.MTFiles={repairExisting,portableMarkdown,init,library,storeFile,remove,load,zipData,media,bind,importImages,duplicate,fill,refs,unpack,
     read:id=>request('GET',id),limit};
 })();

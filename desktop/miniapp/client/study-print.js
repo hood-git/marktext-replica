@@ -518,6 +518,7 @@ function menu(button,action) {
   d.innerHTML='<strong>导出当前文档</strong>'+
     '<button value="print-pdf">PDF 打印排版<small>.pdf</small></button>'+
     '<button value="save-as">Markdown<small>.md</small></button>'+
+    '<button value="save-portable">含图 Markdown<small>.md</small></button>'+
     '<button value="export-html">HTML<small>.html</small></button>';
   document.body.append(d);
   const rect=button.getBoundingClientRect();

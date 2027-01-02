@@ -36,8 +36,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 final class UpdateManager {
     static final String MANIFEST_URL = "https://raw.githubusercontent.com/hood-git/marktext-replica/main/updates/latest.json";
-    static final int CURRENT_VERSION_CODE = 4;
-    static final String CURRENT_VERSION_NAME = "1.2.1";
+    static final int CURRENT_VERSION_CODE = 5;
+    static final String CURRENT_VERSION_NAME = "1.2.2";
 
     private static final int MAX_MANIFEST_BYTES = 256 * 1024;
     private static final int MAX_PART_BYTES = 4 * 1024 * 1024;

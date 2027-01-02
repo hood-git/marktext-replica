@@ -8,7 +8,7 @@
 
   var STORAGE_KEY = 'marktext.replica.v1';
   var VIEW_KEY = 'marktext.replica.view.v1';
-  var APP_VERSION = '1.2.1';
+  var APP_VERSION = '1.2.2';
   var DEFAULT_SETTINGS = {
     theme: 'system',
     fontSize: 16,
@@ -3224,7 +3224,7 @@
         const pending=paths.filter(path=>!map.has(path));
         const result=await MTFiles.bind(doc.id,pending,images);
         if(!result.added){showToast('未找到与当前文档缺图名称匹配的文件');return;}
-        resetEditingFlags();renderAll();
+        mounted=null;resetEditingFlags();renderAll();
         showToast('已为「'+doc.title+'」补齐 '+result.added+' 张图片');
       }catch(err){showToast('图片保存失败 · '+err.message);}
       return;
@@ -3251,9 +3251,32 @@
         const text=(await readFileText(file)).replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
         if(text.includes('\u0000'))throw Error('请选择 UTF-8 文本文件');
         if(text.length>2000000)throw Error('超出当前编辑器的 200 万字符上限');
+        if(files.length===1&&!entry.group&&text.includes('data:image/')){
+          const fixed=await MTFiles.repairExisting(text,state.docs);
+          if(fixed){
+            await setActiveDocument(fixed.doc.id);
+            imported++;lastName=fixed.doc.title;attached+=fixed.added;missing+=fixed.missing.length;
+            continue;
+          }
+        }
         const parts=splitExt(file.name||'导入文档.md');
         const title=uniqueDocTitle(parts.base+parts.ext);
         const refs=MTFiles.refs(text,parseActive(text));
+        if(entry.group&&refs.length){
+          const match=state.docs.find(d=>d.content===text&&d.title===file.name);
+          if(match){
+            const current=await MTFiles.media(match.id);
+            const pending=refs.filter(ref=>!current.has(ref));
+            if(pending.length){
+              const fixed=await MTFiles.bind(match.id,pending,images,entry);
+              if(fixed.added){
+                await setActiveDocument(match.id);
+                imported++;lastName=match.title;attached+=fixed.added;missing+=fixed.missing.length;
+                continue;
+              }
+            }
+          }
+        }
         const doc=await createDocument({title,folder:'导入',content:text});
         imported++;lastName=title;
         if(refs.length){
@@ -3264,6 +3287,8 @@
       }catch(err){problems.push('「'+file.name+'」'+err.message);}
     }
     if(imported) {
+      // Media can change while both the document ID and text stay identical.
+      if(attached)mounted=null;
       resetEditingFlags();resetHistory();dirtyCounter=savedCounter=0;ui.saveState='saved';
       ui.mobileView='editor';refreshCache();renderAll();$('#editor-scroll').scrollTop=0;saveViewState();
       showToast((imported>1?'已导入 '+imported+' 篇文档':'已导入「'+lastName+'」')+
@@ -3275,7 +3300,7 @@
 
 
 
-  async function exportMarkdown(target) {
+  async function exportMarkdown(target, portable) {
     var targetDoc = target || activeDoc();
     if (!targetDoc) { showToast('没有可导出的文档'); return; }
     var isActive = targetDoc.id === state.activeId;
@@ -3286,7 +3311,13 @@
     var doc = findDocById(targetDoc.id) || targetDoc;
     var base = sanitizeFileName(splitExt(doc.title).base);
     var filename = base + '.md';
-    saveFile(filename, doc.content.endsWith('\n') ? doc.content : doc.content + '\n', 'text/markdown');
+    var content=doc.content;
+    if(portable){
+      try {content=await MTFiles.portableMarkdown(doc);}
+      catch(err){showToast(err.message,5000);return;}
+      filename=base+'-含图版.md';
+    }
+    saveFile(filename, content.endsWith('\n')||portable ? content : content + '\n', 'text/markdown');
     showToast(hasAndroidBridge() ? '请选择保存位置…' : ('已导出 ' + filename));
   }
 
@@ -3578,6 +3609,7 @@
       case 'open-file': { var fi = $('#file-input'); if (fi) fi.click(); break; }
       case 'save': void manualSave(); break;
       case 'save-as': void exportMarkdown(doc); break;
+      case 'save-portable': void exportMarkdown(doc,true); break;
       case 'export-html': void exportHtml(doc); break;
       case 'print-pdf':
         if (!doc) return showToast('没有可导出的文档');
