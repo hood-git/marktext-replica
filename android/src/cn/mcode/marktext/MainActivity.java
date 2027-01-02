@@ -173,6 +173,99 @@ public class MainActivity extends Activity {
         }
     }
 
+    // Stage one PDF in private cache. A user-selected SAF destination keeps
+    // saving available on API 26+ without shared storage permissions.
+    private static final int REQ_PDF = 1003;
+    private File pdf;
+    private OutputStream pdfOut;
+    private boolean choosingPdf;
+
+    private synchronized void discardPdf() {
+        if (pdfOut != null) try { pdfOut.close(); } catch (Exception ignored) {}
+        pdfOut = null;
+        if (pdf != null) pdf.delete();
+        pdf = null;
+        choosingPdf = false;
+    }
+
+    private void reportPdf(final String message) {
+        runOnUiThread(() -> {
+            if (webView == null || isFinishing()) return;
+            Toast.makeText(MainActivity.this, message, Toast.LENGTH_SHORT).show();
+            webView.evaluateJavascript("window.__mtPdfResult && window.__mtPdfResult("
+                    + org.json.JSONObject.quote(message) + ")", null);
+        });
+    }
+
+    private synchronized String pdfChunk(String action, String value) {
+        if (choosingPdf) return "{\"ok\":false,\"error\":\"请先完成上次保存\"}";
+        try {
+            if ("begin".equals(action)) {
+                discardPdf();
+                if (value == null || !value.endsWith(".pdf")) throw new IllegalArgumentException();
+                pdf = File.createTempFile("mt-export-", ".pdf", getCacheDir());
+                pdfOut = new java.io.BufferedOutputStream(new FileOutputStream(pdf), 65536);
+            } else if ("abort".equals(action)) {
+                discardPdf();
+            } else if ("append".equals(action) && pdfOut != null) {
+                if (value.length() > 262144) throw new IllegalArgumentException();
+                pdfOut.write(android.util.Base64.decode(value, android.util.Base64.NO_WRAP));
+            } else if ("finish".equals(action) && pdfOut != null) {
+                pdfOut.close();
+                pdfOut = null;
+                choosingPdf = true;
+                String stem = value.replaceAll("[\\\\/:*?\"<>|\\p{Cntrl}]", "_").replaceFirst("\\.pdf$", "");
+                while (stem.getBytes(StandardCharsets.UTF_8).length > 220)
+                    stem = stem.substring(0, stem.offsetByCodePoints(stem.length(), -1));
+                final String filename = stem + ".pdf";
+                runOnUiThread(() -> {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                        intent.addCategory(Intent.CATEGORY_OPENABLE);
+                        intent.setType("application/pdf");
+                        intent.putExtra(Intent.EXTRA_TITLE, filename);
+                        intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                        startActivityForResult(intent, REQ_PDF);
+                    } catch (Exception e) {
+                        discardPdf();
+                        reportPdf("无法打开 PDF 保存位置");
+                    }
+                });
+            } else throw new IllegalArgumentException();
+            return "{\"ok\":true}";
+        } catch (Exception e) {
+            discardPdf();
+            return "{\"ok\":false,\"error\":\"PDF 写入失败，请检查存储空间\"}";
+        }
+    }
+
+    private synchronized void finishPdf(int resultCode, Intent data) {
+        if (!choosingPdf || pdf == null) return;
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+            discardPdf();
+            reportPdf("已取消保存 PDF");
+            return;
+        }
+        final Uri destination = data.getData();
+        final File ready = pdf;
+        pdf = null;
+        choosingPdf = false;
+        new Thread(() -> {
+            try {
+                try (FileInputStream in = new FileInputStream(ready);
+                     OutputStream out = openExportStream(destination)) {
+                    if (out == null) throw new java.io.IOException();
+                    byte[] buffer = new byte[65536];
+                    for (int n; (n = in.read(buffer)) > 0;) out.write(buffer, 0, n);
+                    out.flush();
+                }
+                reportPdf("PDF 已保存");
+            } catch (Exception e) {
+                reportPdf("PDF 保存失败，请检查写入权限和存储空间");
+            } finally { ready.delete(); }
+        }, "SavePdf").start();
+    }
+
     private void startExport(String name, String content, String mime) {
         String safeName = (name == null || name.trim().isEmpty()) ? "MarkText.md" : name.trim();
         String safeMime = (mime == null || mime.trim().isEmpty()) ? "text/plain" : mime.trim();
@@ -248,6 +341,8 @@ public class MainActivity extends Activity {
             }
             filePathCallback.onReceiveValue(results);
             filePathCallback = null;
+        } else if (requestCode == REQ_PDF) {
+            finishPdf(resultCode, data);
         } else if (requestCode == REQ_EXPORT) {
             finishExport(resultCode, data);
         }
@@ -284,6 +379,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        discardPdf();
         if (updateManager != null) {
             updateManager.shutdown();
             updateManager = null;
@@ -309,6 +405,11 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void saveState(String json) {
             writeStateFile(json == null ? "" : json);
+        }
+
+        @JavascriptInterface
+        public String writeDocument(String action, String value) {
+            return pdfChunk(action, value);
         }
 
         @JavascriptInterface

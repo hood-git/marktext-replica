@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
+import { open, readdir, mkdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, resolve, sep } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
@@ -208,6 +208,19 @@ function normalizeSettings(input, base = DEFAULT_SETTINGS) {
   if (Number.isFinite(input.editorWidth)) out.editorWidth = Math.min(1200, Math.max(560, Math.round(input.editorWidth)));
   if (typeof input.autoSave === 'boolean') out.autoSave = input.autoSave;
   if (typeof input.sourceLineNumbers === 'boolean') out.sourceLineNumbers = input.sourceLineNumbers;
+  // Keep the paper preset across Mini App restarts even if the loopback
+  // port (and hence the browser storage origin) changes.
+  const print = input.printDefaults;
+  if (print && ['original', 'compact', 'study', 'dense', 'custom'].includes(print.mode)) {
+    const saved = { mode: print.mode };
+    for (const key of ['font', 'size', 'line', 'space', 'margin', 'gap', 'label']) {
+      if (Number.isFinite(print[key])) saved[key] = print[key];
+    }
+    for (const key of ['smart', 'crop', 'columns']) {
+      if (typeof print[key] === 'boolean') saved[key] = print[key];
+    }
+    out.printDefaults = saved;
+  }
   if (Number.isFinite(input.tabSize)) out.tabSize = input.tabSize === 4 ? 4 : 2;
   return out;
 }
@@ -710,8 +723,83 @@ export async function start(context) {
       }
     }
 
+
+    // Keep imported binaries separate from the Markdown state and its text limits.
+    // Only opaque app-generated IDs become filenames. A short JSON header and
+    // the file bytes are written together, so a partial import is never listed.
+    if (path === '/api/reader' || path.startsWith('/api/reader/')) {
+      if (request.headers['x-mt-reader'] !== '1' ||
+          (request.headers['sec-fetch-site'] && request.headers['sec-fetch-site'] !== 'same-origin')) {
+        return json(response, 403, {error:'local_only'});
+      }
+      const dir = join(dataDir, 'reader');
+      await mkdir(dir, {recursive:true});
+      const valid = /^(?:file-[a-f0-9]{32}|media-[A-Za-z0-9_-]{1,80})$/;
+      if (path === '/api/reader' && method === 'GET') {
+        const items = [];
+        for (const id of await readdir(dir)) {
+          if (!valid.test(id) || !id.startsWith('file-')) continue;
+          let handle;
+          try {
+            handle = await open(join(dir,id),'r');
+            const buf = Buffer.alloc(2048);
+            await handle.read(buf,0,buf.length,0);
+            const info = JSON.parse(buf.toString('utf8',0,buf.indexOf(10)));
+            items.push({...info,id});
+          } catch { /* An unreadable item must not hide other files. */ }
+          finally { await handle?.close(); }
+        }
+        return json(response,200,{items});
+      }
+      const id = path.slice('/api/reader/'.length);
+      if (!valid.test(id)) return json(response,400,{error:'invalid_id'});
+      const target = join(dir,id);
+      if (method === 'GET') {
+        try {
+          const bytes = await readFile(target);
+          const start = bytes.indexOf(10)+1;
+          if (!start || start>2048) throw new Error('bad_header');
+          response.writeHead(200,{'content-type':'application/octet-stream','content-length':bytes.length-start,
+            'x-content-type-options':'nosniff','cache-control':'no-store'});
+          return response.end(bytes.subarray(start));
+        } catch(e) {
+          if (e.code==='ENOENT') {response.writeHead(204);return response.end();}
+          throw e;
+        }
+      }
+      if (method === 'DELETE') {
+        try {await unlink(target);} catch(e) {if(e.code!=='ENOENT')throw e;}
+        return json(response,200,{ok:true});
+      }
+      if (method === 'PUT') {
+        const max=128*1024*1024+2048;
+        if (Number(request.headers['content-length'])>max) return json(response,413,{error:'size'});
+        const chunks=[];
+        let total=0;
+        for await (const data of request) {
+          total+=data.length;
+          if(total>max)return json(response,413,{error:'size'});
+          chunks.push(data);
+        }
+        const bytes=Buffer.concat(chunks);
+        const end=bytes.indexOf(10);
+        if(end<2 || end>2047)return json(response,400,{error:'header'});
+        let info;
+        try { info=JSON.parse(bytes.toString('utf8',0,end)); } catch {}
+        if(!info || info.id!==id || !['pdf','docx','media'].includes(info.kind) ||
+           (info.kind==='media')!==id.startsWith('media-') || typeof info.name!=='string' || info.name.length>255) {
+          return json(response,400,{error:'metadata'});
+        }
+        const tmp=join(dir,'.incoming-'+randomUUID());
+        try {await writeFile(tmp,bytes,{flag:'wx'}); await rename(tmp,target);}
+        catch(e){await unlink(tmp).catch(()=>{});throw e;}
+        return json(response,200,{ok:true});
+      }
+      return json(response,405,{error:'method'});
+    }
+
     if (path === '/api/state' && method === 'GET') {
-      return json(response, 200, state);
+      return json(response, 200, {...state,readerStorage:true});
     }
 
     if (path === '/api/docs' && method === 'POST') {

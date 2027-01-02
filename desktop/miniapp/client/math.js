@@ -226,6 +226,10 @@
     var cmd = this.readCommand();
     if (!cmd) return '';
 
+    if (cmd === 'bar' || cmd === 'overline') {
+      return '<span style="display:inline-block;text-decoration:overline">' + this.parseGroup() + '</span>';
+    }
+
     if (cmd === 'boxed' || cmd === 'fbox') {
       var boxed = this.parseGroup();
       return '<span class="math-boxed">' + boxed + '</span>';

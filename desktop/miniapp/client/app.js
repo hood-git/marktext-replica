@@ -8,7 +8,7 @@
 
   var STORAGE_KEY = 'marktext.replica.v1';
   var VIEW_KEY = 'marktext.replica.view.v1';
-  var APP_VERSION = '1.1.0';
+  var APP_VERSION = '1.2.0';
   var DEFAULT_SETTINGS = {
     theme: 'system',
     fontSize: 16,
@@ -142,6 +142,7 @@
     if (Number.isFinite(src.editorWidth)) out.editorWidth = Math.min(1200, Math.max(560, Math.round(src.editorWidth)));
     if (typeof src.autoSave === 'boolean') out.autoSave = src.autoSave;
     if (typeof src.sourceLineNumbers === 'boolean') out.sourceLineNumbers = src.sourceLineNumbers;
+    if (src.printDefaults && typeof src.printDefaults === 'object') out.printDefaults = src.printDefaults;
     if (Number.isFinite(src.tabSize)) out.tabSize = src.tabSize === 4 ? 4 : 2;
     return out;
   }
@@ -412,6 +413,7 @@
 
   async function deleteDocument(id) {
     var res = await store.deleteDoc(id);
+    void MTFiles.remove('media-'+id).catch(function(){showToast('未能清理关联图片');});
     state.docs = state.docs.filter(function (d) { return d.id !== id; });
     if (res && Object.prototype.hasOwnProperty.call(res, 'activeId')) state.activeId = res.activeId;
     if (state.activeId && !state.docs.some(function (d) { return d.id === state.activeId; })) state.activeId = state.docs[0] ? state.docs[0].id : null;
@@ -710,6 +712,10 @@
 
   /* ---------------- Shell ---------------- */
 
+  function downloadButton() {
+    return '<button type="button" class="icon-btn mt-download" aria-label="导出当前文档" aria-haspopup="dialog" aria-expanded="false" title="导出当前文档">' + icon('download') + '</button>';
+  }
+
   function buildShell() {
     var app = $('#app');
     app.className = 'app';
@@ -721,7 +727,7 @@
       '    <button type="button" class="word-count-btn" id="btn-stats" aria-label="文档统计" aria-haspopup="dialog" aria-expanded="false">字数 0</button>',
       '  </div>',
       '  <div class="breadcrumb" id="breadcrumb" aria-label="文档位置"></div>',
-      '  <div class="titlebar-right">',
+      '  <div class="titlebar-right">', downloadButton(),
       '    <button type="button" class="win-btn" id="btn-win-min" aria-label="收起侧边栏" title="收起侧边栏">' + icon('min') + '</button>',
       '    <button type="button" class="win-btn" id="btn-win-max" aria-label="切换全屏" title="切换全屏">' + icon('max') + '</button>',
       '    <button type="button" class="win-btn win-close" id="btn-win-close" aria-label="关闭当前文档" title="关闭当前文档">' + icon('close') + '</button>',
@@ -744,6 +750,7 @@
       '    <header class="mobile-topbar" id="mobile-topbar">',
       '      <button type="button" class="icon-btn" id="btn-mobile-drawer" aria-label="打开大纲与文档库">' + icon('menu') + '</button>',
       '      <div class="mobile-title-wrap"><div class="mobile-title" id="mobile-title">MarkText</div><div class="mobile-sub" id="mobile-sub">已保存</div></div>',
+      downloadButton(),
       '      <button type="button" class="icon-btn" id="btn-mobile-mode" aria-label="切换到预览" title="切换到预览">' + icon('eye') + '</button>',
       '      <button type="button" class="icon-btn" id="btn-mobile-more" aria-label="更多操作" title="更多操作">' + icon('more') + '</button>',
       '    </header>',
@@ -789,12 +796,12 @@
       '    <div class="mobile-screen-head">',
       '      <div><h1 class="mobile-screen-title">MarkText</h1><div class="mobile-screen-sub" id="mobile-lib-count">文档库</div></div>',
       '      <div class="mobile-lib-actions">',
-      '        <button type="button" class="btn btn-sm" data-action="open-file" aria-label="导入 Markdown 文件">' + icon('upload') + '<span>导入</span></button>',
+      '        <button type="button" class="btn btn-sm" data-action="open-file" aria-label="导入 Markdown、PDF、DOCX 或 ZIP 文件">' + icon('upload') + '<span>导入</span></button>',
       '        <button type="button" class="btn btn-primary btn-sm" data-action="new-doc">' + icon('plus') + '<span>新建</span></button>',
       '      </div>',
       '    </div>',
       '    <div class="mobile-lib-tools">',
-      '      <div class="mobile-lib-search">' + icon('search') + '<input id="mobile-lib-search" type="search" placeholder="搜索文档" aria-label="搜索文档" autocomplete="off"></div>',
+      '      <div class="import-hint">支持 MD、PDF、DOCX 和 ZIP，可多选文档与配图</div><div class="mobile-lib-search">' + icon('search') + '<input id="mobile-lib-search" type="search" placeholder="搜索文档" aria-label="搜索文档" autocomplete="off"></div>',
       '    </div>',
       '    <div class="mobile-lib-list" id="mobile-lib-list"></div>',
       '  </section>',
@@ -810,7 +817,7 @@
       '<div id="popover-root"></div>',
       '<div class="toast-region" id="toast-region" role="status" aria-live="polite"></div>',
       '<div class="sr-only" id="sr-live" role="status" aria-live="polite"></div>',
-      '<input type="file" id="file-input" accept=".md,.markdown,.mdown,.mkd,.txt,text/markdown,text/plain" multiple hidden>'
+      '<input type="file" id="file-input" accept=".md,.markdown,.mdown,.mkd,.txt,text/markdown,text/plain,.pdf,.docx,.zip,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/zip,image/*" multiple hidden>'
     ].join('\n');
   }
 
@@ -1009,7 +1016,7 @@
       '  <button type="button" class="btn btn-sm" data-action="open-file">' + icon('folderOpen') + '<span>打开</span></button>',
       '</div>',
       '<div class="side-search"><span class="side-search-icon">' + icon('search') + '</span><input id="file-search" type="search" placeholder="搜索文档" aria-label="搜索文档" value="' + MTMD.escape(ui.fileSearch) + '" autocomplete="off"></div>',
-      '<div class="side-section-label">文档库 · ' + state.docs.length + ' 篇</div>',
+      '<div class="side-section-label">文档库 · ' + (state.docs.length + MTFiles.library.length) + ' 篇</div><div class="import-hint">MD / PDF / DOCX / ZIP<br>可同时选择文档和配图</div>',
       '<div id="files-list"></div>'
     ].join('');
   }
@@ -1038,11 +1045,12 @@
     var wrap = $('#files-list');
     if (!wrap) return;
     var docs = filterDocs(ui.fileSearch);
-    if (!docs.length) {
+    var refs = MTReader.rows(ui.fileSearch);
+    if (!refs && !docs.length) {
       wrap.innerHTML = '<div class="files-empty">' + (ui.fileSearch.trim() ? '没有匹配的文档。' : '文档库为空，点击上方「新建」或「打开」开始。') + '</div>';
       return;
     }
-    wrap.innerHTML = docs.map(fileRowHTML).join('');
+    wrap.innerHTML = refs + docs.map(fileRowHTML).join('');
   }
 
   function renderSidebar() {
@@ -1063,7 +1071,7 @@
       '<p>从文档库选择一篇继续写作，或者新建一篇空白 Markdown 文档。所有内容都会保存在本机文档库中。</p>' +
       '<div class="doc-placeholder-actions">' +
       '<button type="button" class="btn btn-primary" data-action="new-doc">' + icon('plus') + '<span>新建文档</span></button>' +
-      '<button type="button" class="btn" data-action="open-file">' + icon('folderOpen') + '<span>打开 Markdown 文件</span></button>' +
+      '<button type="button" class="btn" data-action="open-file">' + icon('folderOpen') + '<span>打开 Markdown、PDF、DOCX 或 ZIP 文件</span></button>' +
       '</div></div>';
   }
 
@@ -1119,7 +1127,7 @@
     if (!blocks.length && !ed) {
       html = '<p class="md-p" data-block="0" data-empty-open="1"><span class="empty-hint">输入 Markdown，或点击这里开始写作…</span></p>';
     }
-    host.innerHTML = html;
+    MTFiles.fill(host, html, doc.id, showToast);
     if (scroll) scroll.scrollTop = keepScroll;
   }
 
@@ -1145,13 +1153,14 @@
     var list = $('#mobile-lib-list');
     if (!list) return;
     var count = $('#mobile-lib-count');
-    if (count) count.textContent = state.docs.length ? (state.docs.length + ' 篇文档 · 仅保存在本机') : '文档库';
+    if (count) count.textContent = (state.docs.length + MTFiles.library.length) + ' 篇 · 仅保存在本机';
     var docs = filterDocs(ui.mobileLibSearch);
-    if (!docs.length) {
-      list.innerHTML = '<div class="mobile-empty">' + (ui.mobileLibSearch.trim() ? '没有找到匹配的文档。' : '文档库还是空的。点击右上角「新建」开始写作，或「导入」打开已有的 Markdown 文件。') + '</div>';
+    var refs = MTReader.rows(ui.mobileLibSearch);
+    if (!refs && !docs.length) {
+      list.innerHTML = '<div class="mobile-empty">' + (ui.mobileLibSearch.trim() ? '没有找到匹配的文档。' : '文档库还是空的。点击右上角「新建」开始写作，或「导入」打开已有的 Markdown、PDF、DOCX 或 ZIP 文件。') + '</div>';
       return;
     }
-    list.innerHTML = docs.map(function (doc) {
+    list.innerHTML = refs + docs.map(function (doc) {
       var active = doc.id === state.activeId;
       var snippet = makeSnippet(doc.content);
       var words = MTMD.countStats(doc.content).words;
@@ -1429,7 +1438,7 @@
 
   function shortcutsHTML() {
     var rows = [
-      ['新建文档', 'Ctrl + N'], ['打开 / 导入 Markdown 文件', 'Ctrl + O'], ['保存到文档库', 'Ctrl + S'],
+      ['新建文档', 'Ctrl + N'], ['打开 / 导入 Markdown、PDF、DOCX 或 ZIP 文件', 'Ctrl + O'], ['保存到文档库', 'Ctrl + S'],
       ['实时编辑 / 源代码模式', 'Ctrl + E'], ['查找', 'Ctrl + F'], ['替换', 'Ctrl + H'],
       ['主菜单', 'Ctrl + Shift + P'], ['显示 / 隐藏侧边栏', 'Ctrl + Shift + L'],
       ['标题 1 – 6', 'Ctrl + 1 … 6'], ['加粗 / 斜体 / 链接', 'Ctrl + B / I / K'],
@@ -1719,7 +1728,7 @@
       return '<div class="modal-overlay" data-overlay-backdrop="1"><div class="modal" role="dialog" aria-modal="true" aria-label="更多操作" tabindex="-1">' +
         '<div class="modal-head"><h2 class="modal-title" id="modal-title">更多操作</h2><button type="button" class="icon-btn" data-modal-close aria-label="关闭">' + icon('x') + '</button></div>' +
         '<div class="modal-body" style="padding:8px">' +
-        (docNow ? item('save-as', 'download', '另存为 Markdown…') + item('export-html', 'code', '导出为 HTML') + (hasAndroidBridge() ? '' : item('print-pdf', 'printer', '打印 / 导出 PDF…')) + '<div class="menu-sep"></div>' : '') +
+        (docNow ? item('save-as', 'download', '另存为 Markdown…') + item('export-html', 'code', '导出为 HTML') + item('print-pdf', 'printer', '打印 / 导出 PDF…') + '<div class="menu-sep"></div>' : '') +
         item('replace', 'search', '查找与替换') +
         (docNow ? item('toggle-source', 'code', ui.sourceMode ? '退出源代码模式' : '源代码模式') : '') +
         (docNow ? item('rename-doc', 'edit3', '重命名…') : '') +
@@ -2967,7 +2976,8 @@
     var parts = splitExt(doc.title);
     var copyTitle = uniqueDocTitle(parts.base + ' 副本' + parts.ext);
     try {
-      await createDocument({ title: copyTitle, folder: doc.folder, content: doc.content });
+      var copy=await createDocument({ title: copyTitle, folder: doc.folder, content: doc.content });
+      await MTFiles.duplicate(doc.id,copy.id).catch(function(){showToast('未能复制关联图片');});
     } catch (err) { console.error(err); showToast('创建副本失败'); return; }
     resetEditingFlags();
     resetHistory();
@@ -2993,44 +3003,77 @@
     });
   }
 
-  async function handleFileImport(e) {
-    var files = Array.prototype.slice.call(e.target.files || []);
-    e.target.value = '';
-    if (!files.length) return;
-    if (files.length > 20) { showToast('一次最多导入 20 个文件'); return; }
-    if (ui.editing) commitEditing();
-    var ok = await flushSave();
-    if (!ok) { showToast('保存当前文档失败，已取消导入'); return; }
-    var imported = 0;
-    var lastName = null;
-    for (var i = 0; i < files.length; i += 1) {
-      var file = files[i];
-      try {
-        if (file.size > 5 * 1024 * 1024) { showToast('「' + (file.name || '文件') + '」超过 5 MB，已跳过'); continue; }
-        var text = await readFileText(file);
-        text = text.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
-        var title = (file.name || '导入文档.md').trim() || '导入文档.md';
-        var parts = splitExt(title);
-        title = uniqueDocTitle(parts.base + parts.ext);
-        await createDocument({ title: title, folder: '导入', content: text });
-        imported += 1;
-        lastName = title;
-      } catch (err) {
-        console.error('import failed', err);
-        showToast('导入「' + (file.name || '文件') + '」失败');
-      }
-    }
-    if (imported) {
-      resetEditingFlags();
-      resetHistory();
-      dirtyCounter = 0;
-      savedCounter = 0;
-      ui.saveState = 'saved';
-      refreshCache();
-      renderAll();
-      showToast(imported > 1 ? ('已导入 ' + imported + ' 篇文档') : ('已导入「' + lastName + '」'));
-    }
+  function refreshLibrary() {
+    renderSidebar();
+    renderMobileLibraryList();
   }
+
+  async function handleFileImport(e) {
+    const files=Array.from(e.target.files||[]);
+    e.target.value='';
+    if(!files.length)return;
+    if(ui.editing)commitEditing();
+    if(!await flushSave()){showToast('保存当前文档失败，已取消导入');return;}
+    let entries;
+    try{entries=await MTFiles.unpack(files);}
+    catch(err){showToast('无法打开压缩包，请检查文件是否完整、未加密 · '+err.message,6500);return;}
+    const docs=entries.filter(x=>x.kind&&x.kind!=='image');
+    const images=entries.filter(x=>x.kind==='image');
+    if(!docs.length){
+      if(!images.length){showToast('请使用 Markdown、PDF、DOCX 或包含这些文件的 ZIP');return;}
+      const doc=activeDoc();
+      if(!doc){showToast('请先打开需要图片的 Markdown 文档');return;}
+      try{
+        const paths=MTFiles.refs(doc.content);
+        const map=await MTFiles.media(doc.id);
+        const pending=paths.filter(path=>!map.has(path));
+        const result=await MTFiles.bind(doc.id,pending,images);
+        if(!result.added){showToast('未找到与当前文档缺图名称匹配的文件');return;}
+        resetEditingFlags();renderAll();
+        showToast('已为「'+doc.title+'」补齐 '+result.added+' 张图片');
+      }catch(err){showToast('图片保存失败 · '+err.message);}
+      return;
+    }
+    if(docs.length>20){showToast('一次最多导入 20 篇文档，配图不计入数量');return;}
+    let imported=0,lastName='',missing=0,reader=null;
+    const problems=[];
+    for(const entry of docs) {
+      const file=entry.file;
+      try{
+        if(entry.kind!=='md'){
+          if(file.size>MTFiles.limit)throw Error('超过 128 MB');
+          const header=await file.slice(0,1024).text();
+          if(entry.kind==='pdf'?!header.includes('%PDF-'):!header.startsWith('PK'))throw Error('文件格式不匹配');
+          if(reader)await MTFiles.storeFile(reader.file,reader.kind);
+          reader={file,kind:entry.kind,name:file.name};
+          continue;
+        }
+        if(file.size>5*1024*1024)throw Error('超过 5 MB');
+        const text=(await readFileText(file)).replace(/^\uFEFF/,'').replace(/\r\n?/g,'\n');
+        if(text.includes('\u0000'))throw Error('请选择 UTF-8 文本文件');
+        if(text.length>2000000)throw Error('超出当前编辑器的 200 万字符上限');
+        const parts=splitExt(file.name||'导入文档.md');
+        const title=uniqueDocTitle(parts.base+parts.ext);
+        const refs=MTFiles.refs(text);
+        const doc=await createDocument({title,folder:'导入',content:text});
+        imported++;lastName=title;
+        if(refs.length){
+          const result=await MTFiles.bind(doc.id,refs,images,entry);
+          missing+=result.missing.length;
+        }
+      }catch(err){problems.push('「'+file.name+'」'+err.message);}
+    }
+    if(imported) {
+      resetEditingFlags();resetHistory();dirtyCounter=savedCounter=0;ui.saveState='saved';
+      ui.mobileView='editor';refreshCache();renderAll();$('#editor-scroll').scrollTop=0;saveViewState();
+      showToast((imported>1?'已导入 '+imported+' 篇文档':'已导入「'+lastName+'」')+
+        (missing?'，还需补选 '+missing+' 张图片':''),3500);
+    }
+    if(problems.length)showToast(problems.join('，'),6500);
+    if(reader){refreshLibrary();await MTReader.open(reader,refreshLibrary);}
+  }
+
+
 
   async function exportMarkdown(target) {
     var targetDoc = target || activeDoc();
@@ -3311,6 +3354,23 @@
     renderAll();
   }
 
+  function savePrintDefaults(value) {
+    var previous = state.settings;
+    var next = Object.assign({}, previous, { printDefaults: value });
+    state.settings = next;
+    var task = settingsQueue.then(async function () {
+      try {
+        var saved = await persistSettings(next);
+        return !!saved.printDefaults;
+      } catch (error) {
+        if (state.settings === next) state.settings = previous;
+        throw error;
+      }
+    });
+    settingsQueue = task.catch(function () {});
+    return task;
+  }
+
   function applyAction(action, arg) {
     var doc = activeDoc();
     switch (action) {
@@ -3320,6 +3380,14 @@
       case 'save-as': void exportMarkdown(doc); break;
       case 'export-html': void exportHtml(doc); break;
       case 'print-pdf':
+        if (!doc) return showToast('没有可导出的文档');
+        closeOverlays();
+        window.MTPrint.open(doc.id, sanitizeFileName(splitExt(doc.title).base),
+          composeMarkdownWithEditing(), function () { applyAction('system-print'); },
+          function () { if (activeDoc() === doc && !ui.editing && !ui.sourceMode) renderEditor(); },
+          state.settings.printDefaults, savePrintDefaults);
+        break;
+      case 'system-print':
         if (ui.editing) commitEditing();
         closeOverlays();
         setTimeout(function () { try { window.print(); } catch (err) { showToast('当前环境不支持打印'); } }, 160);
@@ -3381,9 +3449,26 @@
   function onDocumentClick(e) {
     var t = e.target;
     if (!t || !t.closest) return;
+    var reference=t.closest('[data-reference],[data-forget]');
+    if(reference){
+      e.preventDefault();
+      if(reference.dataset.forget) MTReader.forget(reference.dataset.forget,refreshLibrary);
+      else {
+        var item=MTFiles.library.find(x=>x.id===reference.dataset.reference);
+        if(item) void MTReader.open(item,refreshLibrary);
+      }
+      return;
+    }
 
     if (!t.closest('#popover-root') && !t.closest('#btn-stats')) closePopover();
 
+    var download = t.closest('.mt-download');
+    if (download) {
+      if (!activeDoc()) return showToast('没有可导出的文档');
+      closeOverlays();
+      window.MTPrint.menu(download, applyAction);
+      return;
+    }
     var backdrop = t.closest('[data-overlay-backdrop]');
     if (backdrop && t === backdrop) { e.preventDefault(); closeOverlays(); return; }
 
@@ -3462,6 +3547,7 @@
   }
 
   function onGlobalKeydown(e) {
+    if (MTReader.active() || window.MTPrint.active()) return;
     var key = e.key;
     var mod = e.ctrlKey || e.metaKey;
 
@@ -3554,6 +3640,7 @@
   };
 
   window.__androidBack = function () {
+    if (MTReader.close() || window.MTPrint.back()) return true;
     if (ui.menuOpen || ui.modal) { closeOverlays(); return true; }
     var pop = $('#popover-root');
     if (pop && pop.innerHTML) { closePopover(); return true; }
@@ -3598,6 +3685,8 @@
           throw loadErr;
         }
       }
+      try { await MTFiles.init(store.kind==='remote' && !!loaded.readerStorage); }
+      catch { pendingInitToast='无法载入本机图片和只读文档库'; }
       var normalized = normalizeLoadedState(loaded);
       state.docs = normalized.docs;
       state.settings = normalized.settings;

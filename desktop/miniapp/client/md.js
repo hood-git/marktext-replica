@@ -660,6 +660,7 @@
           if (['SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'LINK', 'META', 'FORM', 'INPUT', 'BUTTON', 'TEXTAREA', 'SELECT', 'VIDEO', 'AUDIO', 'CANVAS'].indexOf(tag) >= 0) {
             child.remove();
           } else {
+            clean(child);
             while (child.firstChild) node.insertBefore(child.firstChild, child);
             child.remove();
           }
@@ -677,7 +678,7 @@
         }
         if (tag === 'IMG') {
           var src = child.getAttribute('src') || '';
-          if (!/^(https?:|data:image\/)/i.test(src)) child.remove();
+          if (!src || safeUrl(src, true) === '#') child.remove();
           else { child.setAttribute('loading', 'lazy'); child.setAttribute('class', 'md-image'); }
         }
         if (tag === 'SPAN') {
@@ -744,6 +745,7 @@
           var descEl = svg.getElementsByTagName('desc')[0];
           var title = titleEl ? String(titleEl.textContent || '').trim() : '';
           var desc = descEl ? String(descEl.textContent || '').trim() : '';
+          if (!svg.getAttribute('xmlns')) svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
           var serialized = new XMLSerializer().serializeToString(svg);
           if (serialized && serialized.indexOf('<svg') === 0) {
             result = {
@@ -849,6 +851,10 @@
       case 'hr':
         return '<hr class="md-hr" data-block="' + idx + '">';
       case 'html':
+        if (/^\s*<svg[\s>]/i.test(b.html)) {
+          var rawFigure = renderSvgFigure(b.html, index, readOnly);
+          if (rawFigure) return rawFigure;
+        }
         return '<div class="md-html" data-block="' + idx + '">' + sanitizeHtml(b.html) + '</div>';
       default:
         return '<p class="md-p" data-block="' + idx + '">' + esc(b.raw || '') + '</p>';
@@ -973,6 +979,7 @@
 
   global.MTMD = {
     escape: esc,
+    exportStyles: EXPORT_CSS,
     normalizeMarkdown: normalizeMarkdown,
     parseMarkdown: parseMarkdown,
     serializeBlocks: serializeBlocks,
