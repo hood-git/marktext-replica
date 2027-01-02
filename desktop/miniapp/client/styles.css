@@ -3585,3 +3585,32 @@ button.mt-unlinked {max-width:100%;white-space:normal;overflow-wrap:anywhere;pad
   .mt-reader footer {padding-bottom:max(6px,env(safe-area-inset-bottom));flex-wrap:wrap}
 }
 @media print {.mt-image-note,.mt-unlinked {display:none!important}}
+
+/* Continuous documents use the native scroll surface on touch and desktop. */
+.mt-reader .reader-body {display:flex;flex:1;min-height:0;position:relative}
+.mt-reader .reader-view {flex:1;min-width:0;outline:none;touch-action:pan-x pan-y pinch-zoom;overflow-anchor:none;scroll-behavior:auto}
+.reader-pages {scrollbar-gutter:stable}
+.reader-pages .reader-sheet {width:var(--paper-width);aspect-ratio:var(--paper-ratio);overflow:hidden;contain:layout paint;box-shadow:0 1px 5px #0002}
+.reader-pages .reader-sheet+.reader-sheet {margin-top:12px}
+.reader-pages .reader-sheet:not([data-loaded]):empty::after {content:'第 ' attr(data-page) ' 页';position:absolute;inset:0;display:grid;place-items:center;color:#8c9297;font-size:13px}
+.reader-pages .reader-sheet canvas {position:absolute;inset:0}
+.reader-pages .reader-retry {position:absolute;inset:42% 5%;white-space:normal}
+.mt-reader .reader-sheet .reader-link {position:absolute;margin:0;padding:0;min-height:0;border-radius:0}
+.mt-reader .reader-sheet .reader-link:hover {background:#21b56f24}
+.mt-reader header {border-bottom:1px solid var(--divider)}
+.mt-reader header button svg {width:19px;height:19px;display:block}
+.mt-reader header button:has(svg) {display:grid;place-items:center;min-width:36px;padding:0}
+.mt-reader header button[aria-expanded=true] {color:var(--accent-strong);background:var(--accent-soft)}
+.mt-reader footer {border-top:1px solid var(--divider)}
+.mt-reader .reader-outline {flex:0 0 270px;overflow:auto;background:var(--bg-elev);border-right:1px solid var(--divider);padding:6px 0;overscroll-behavior:contain}
+.mt-reader .reader-outline button {display:block;width:100%;text-align:left;white-space:normal;overflow-wrap:anywhere;line-height:1.45;padding-block:7px;border-radius:0}
+.mt-reader .reader-outline[hidden],.mt-reader form[hidden] {display:none}
+.mt-reader .reader-message {overflow-wrap:anywhere}
+.mt-reader form input {width:0}
+@media(max-width:720px){
+  .mt-reader .reader-outline {position:absolute;inset:0 auto 0 0;width:min(84%,318px);z-index:2;box-shadow:4px 0 18px #0002}
+  .mt-reader header {gap:1px}
+  .mt-reader header strong {font-size:14px}
+  .mt-reader form button {min-width:34px}
+  .mt-reader footer {gap:2px}
+}

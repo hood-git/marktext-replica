@@ -511,7 +511,7 @@ async function snapshot(id,markdown,signal,status,parsed) {
 }
 
 let active=null;
-function menu(button,action) {
+function menu(button,action,pdf=false) {
   if(active)return;
   const d=element('dialog','mt-export');
   d.setAttribute('aria-label','导出当前文档');
@@ -520,6 +520,14 @@ function menu(button,action) {
     '<button value="save-as">Markdown<small>.md</small></button>'+
     '<button value="save-portable">含图 Markdown<small>.md</small></button>'+
     '<button value="export-html">HTML<small>.html</small></button>';
+  if(pdf){
+    d.querySelector('[value="save-portable"]').remove();
+    d.querySelector('[value="save-as"]').firstChild.data='提取文字为 Markdown';
+    d.querySelector('[value="export-html"]').firstChild.data='提取文字为 HTML';
+    const original=element('button','','保存 PDF 原件');
+    original.value='original-pdf';original.append(element('small','','.pdf'));
+    d.querySelector('strong').after(original);
+  }
   document.body.append(d);
   const rect=button.getBoundingClientRect();
   function close(){
@@ -537,7 +545,7 @@ function menu(button,action) {
   d.onkeydown=e=>{
     if(['ArrowUp','ArrowDown'].includes(e.key)){
       e.preventDefault();const buttons=[...d.querySelectorAll('button')];
-      buttons[(buttons.indexOf(document.activeElement)+(e.key==='ArrowDown'?1:2))%3].focus();
+      buttons[(buttons.indexOf(document.activeElement)+(e.key==='ArrowDown'?1:buttons.length-1))%buttons.length].focus();
     }
   };
   d.showModal();
@@ -562,7 +570,76 @@ const markup=
   '<button data-do="native">矢量打印 / 另存为 PDF</button><button data-do="system">打开原有系统打印</button></section></div>'+
   '<footer><span role="status"></span><button data-do="save">保存为默认设置</button><button data-do="trial">试打印一页</button><button data-do="export">导出 PDF</button></footer>';
 
-async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,parsed) {
+
+// Preserve each PDF page as a unit, including diagrams, tables and scans.
+// The preview and writer use the same tile positions and PDF.js transforms.
+const sheetPresets={original:[1,1,0,0],compact:[2,1,6,4],study:[2,2,6,4],dense:[3,3,5,3]};
+const sheetLabels={original:'单页',compact:'2 合 1',study:'4 合 1',dense:'9 合 1',custom:'自定义'};
+const sheetFields=[['cols','横向页数',1,4,1,' 页'],['rows','纵向页数',1,4,1,' 页'],['margin','页边距',0,22,1,' mm'],['gap','间距',0,12,1,' mm']];
+function paperSettings(mode,values={}){
+  const o={mode:Object.hasOwn(sheetLabels,mode)?mode:'study'};
+  sheetFields.forEach(([name,,lo,hi],i)=>{
+    const v=sheetPresets[o.mode]?.[i]??values[name]??sheetPresets.study[i];
+    o[name]=Math.min(hi,Math.max(lo,Math.round(Number(v)||0)));
+  });
+  return o;
+}
+function paperPlan(pdf,o,only){
+  const landscape=o.cols>o.rows;
+  const width=landscape?HEIGHT:WIDTH,height=landscape?WIDTH:HEIGHT;
+  const margin=px(o.margin),gap=px(o.gap),per=o.cols*o.rows;
+  const w=(width-2*margin-(o.cols-1)*gap)/o.cols;
+  const h=(height-2*margin-(o.rows-1)*gap)/o.rows;
+  const pages=Array.from({length:only==null?Math.ceil(pdf.numPages/per):1},(_,i)=>only??i);
+  async function paint(canvas,index,signal,add){
+    const ctx=canvas.getContext('2d',{alpha:false});
+    const density=canvas.width/width;
+    ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);
+    for(let k=0;k<per;k++){
+      signal.throwIfAborted();
+      const n=pages[index]*per+k+1;
+      if(n>pdf.numPages)break;
+      const source=await pdf.getPage(n);
+      signal.throwIfAborted();
+      const vp=source.getViewport({scale:1});
+      const scale=Math.min(w/vp.width,h/vp.height);
+      const view=source.getViewport({scale});
+      const x=margin+(k%o.cols)*(w+gap)+(w-view.width)/2;
+      const y=margin+Math.floor(k/o.cols)*(h+gap)+(h-view.height)/2;
+      const tile=element('canvas','');
+      tile.width=Math.max(1,Math.round(view.width*density));tile.height=Math.max(1,Math.round(view.height*density));
+      try{
+        const task=source.render({canvasContext:tile.getContext('2d',{alpha:false}),viewport:view,transform:[density,0,0,density,0,0]});
+        const cancel=()=>task.cancel();
+        if(signal.aborted)cancel();
+        signal.addEventListener('abort',cancel,{once:true});
+        try{await task.promise;}finally{signal.removeEventListener('abort',cancel);}
+        signal.throwIfAborted();
+        ctx.drawImage(tile,x*density,y*density,view.width*density,view.height*density);
+        if(add){
+          const words=await source.getTextContent();
+          for(const t of words.items){
+            if(!t.str)continue;
+            const m=pdfjsLib.Util.transform(view.transform,t.transform);
+            const ht=Math.hypot(m[2],m[3]);
+            add(t.str,{left:x+m[4],top:y+m[5]-ht*.83,width:t.width*scale,height:ht},index);
+          }
+        }
+      }finally{tile.width=tile.height=0;source.cleanup();}
+    }
+  }
+  return {pages,width,height,landscape,paint};
+}
+function pdfPrint(pdf,filename,start){
+  let saved;
+  try{saved=JSON.parse(localStorage.getItem('mt-pdf-layout'));}catch{}
+  const defaults=paperSettings(saved?.mode,saved);
+  return open(null,filename.replace(/\.pdf$/i,'')+'-打印',null,null,null,defaults,async value=>{
+    localStorage.setItem('mt-pdf-layout',JSON.stringify(value));return true;
+  },null,{pdf,start});
+}
+
+async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,parsed,source) {
   if(active)return;
   const d=element('dialog','mt-print');d.setAttribute('aria-label','PDF 打印排版');
   d.innerHTML=markup;document.body.append(d);
@@ -572,6 +649,17 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,par
   const controller=new AbortController(),{signal}=controller;
   let o=defaults?settings(defaults.mode,defaults):load(),page=0,plan,original,base,meta,missing,job,timer,generation=0;
   const mobile=!!window.AndroidBridge;
+  let previewJob;
+  const options=source?paperSettings:settings;
+  if(source){
+    o=options(defaults.mode,defaults);
+    page=Math.floor((source.start-1)/(o.cols*o.rows));
+    for(const b of d.querySelectorAll('[data-mode]'))b.textContent=sheetLabels[b.dataset.mode];
+    $('.mt-tuning').innerHTML=sheetFields.map(([name,label,min,max,step,unit])=>{
+      const attrs=' name="'+name+'" min="'+min+'" max="'+max+'" step="'+step+'" aria-label="'+label+'"';
+      return '<div class="mt-field"><label for="mt-sheet-'+name+'">'+label+'</label><input id="mt-sheet-'+name+'" type="range"'+attrs+'><input type="number"'+attrs+'><span>'+unit+'</span></div>';
+    }).join('');
+  }
   $('header span').textContent=name+'.pdf';
   window.__mtPdfResult=msg=>{if(!signal.aborted)status(msg);};
   function update(skip){
@@ -581,11 +669,16 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,par
     act('system').hidden=mobile||!fixed;act('native').hidden=mobile;
     $('.mt-hint').textContent=fixed?'按原版字号与段距预览 A4 单栏。原有系统打印会使用浏览器自身的纸张和边距设置。':
       '图宽按整页版心计算。智能缩放会为小字放大图示，宽图可跨栏。试印时请按 100% 实际大小打印。';
+    if(source){
+      act('system').hidden=act('native').hidden=true;
+      $('header small').textContent=o.cols>o.rows?'A4 横向':'A4 纵向';
+      $('.mt-hint').textContent='每张纸放 '+(o.cols*o.rows)+' 页，按原顺序排列。试打印仅生成当前预览这一张。修改正文字号可返回阅读页，点铅笔创建文字副本。';
+    }
     for(const field of d.querySelectorAll('input[name]')) {
       if(field===skip)continue;
       const k=field.name;
       if(field.type==='checkbox') field.checked=o[k];else field.value=o[k];
-      field.disabled=k==='gap'&&!o.columns||k==='label'&&!o.smart;
+      field.disabled=!source&&(k==='gap'&&!o.columns||k==='label'&&!o.smart);
     }
   }
   function busy(wait) {
@@ -596,17 +689,18 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,par
     nav.disabled=stop;act('prev').disabled=stop||!page;act('next').disabled=stop||page+1>=plan.pages.length;
   }
   function resize(){
+    const WIDTH=plan?.width||MTPdf.WIDTH,HEIGHT=plan?.height||MTPdf.HEIGHT;
     const scale=view.classList.contains('zoom')?Math.max(1.45,view.clientWidth/WIDTH):Math.min((view.clientWidth-24)/WIDTH,(view.clientHeight-24)/HEIGHT);
     $('canvas').style.width=Math.max(1,WIDTH*scale)+'px';
   }
   const observer=new ResizeObserver(resize);
   observer.observe(view);
   function clearPlans(){
-    plan?.host.remove();original?.host.remove();plan=original=null;
+    plan?.host?.remove();original?.host?.remove();plan=original=null;
   }
   function close(){
     if(job){job.abort();status('正在取消…');return;}
-    clearTimeout(timer);controller.abort();observer.disconnect();generation++;
+    clearTimeout(timer);previewJob?.abort();controller.abort();observer.disconnect();generation++;
     clearPlans();$('canvas').width=$('canvas').height=0;d.close();d.remove();active=null;delete window.__mtPdfResult;
   }
   active=close;
@@ -615,17 +709,20 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,par
     if(!original||signal.aborted||job||n!==generation)return;
     try{
       if(flow) {
-        if(plan && plan!==original)plan.host.remove();
+        if(plan && plan!==original)plan.host?.remove();
         plan=null;
-        plan=o.mode==='original'?original:layout(base,meta,o);
+        plan=source?paperPlan(source.pdf,o):o.mode==='original'?original:layout(base,meta,o);
       }
       const total=plan.pages.length,orig=original.pages.length,diff=100*(1-total/orig);
       page=Math.max(0,Math.min(total-1,page));nav.value=page+1;nav.max=total;$('.mt-nav span').textContent='/ '+total;
       count.textContent='原版 '+orig+' 页 → 当前 '+total+' 页';
       count.append(element('strong','',(diff>=0?'节省 ':'增加 ')+Math.abs(diff).toFixed(1)+'%'));
-      const canvas=element('canvas','');canvas.width=Math.round(WIDTH*MTPdf.SCALE);canvas.height=Math.round(HEIGHT*MTPdf.SCALE);
+      const canvas=element('canvas','');
+      const scale=source?Math.min(2,Math.max(1,devicePixelRatio)):MTPdf.SCALE;
+      canvas.width=Math.round((plan.width||WIDTH)*scale);canvas.height=Math.round((plan.height||HEIGHT)*scale);
       canvas.setAttribute('aria-label','打印预览');
-      await MTPdf.paint(canvas,plan,page);
+      previewJob=new AbortController();
+      await MTPdf.paint(canvas,plan,page,previewJob.signal);
       if(n!==generation||signal.aborted){canvas.width=canvas.height=0;return;}
       const old=$('canvas');old.replaceWith(canvas);old.width=old.height=0;resize();view.scrollTo(0,0);
       busy(false);status(missing.size?'缺图预览 · 补齐后可导出':'');
@@ -633,11 +730,13 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,par
   }
   function queue(flow=true,delay=160){
     if(!original || job)return;
+    previewJob?.abort();
     const n=++generation;
     clearTimeout(timer);busy(true);status('正在排版…');
     timer=setTimeout(()=>preview(n,flow),delay);
   }
   async function prepare(){
+    if(source){busy(true);missing=new Set();original=paperPlan(source.pdf,paperSettings('original'));return preview(++generation,true);}
     clearTimeout(timer);generation++;clearPlans();busy(true);
     $('.mt-files').hidden=true;
     try{
@@ -661,13 +760,13 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,par
     let out;
     $('.mt-work').inert=true;busy(true);act('close').textContent='取消';act('close').setAttribute('aria-label','取消导出');
     try{
-      out=trial?calibration(base,meta,o):plan;
+      out=trial?(source?paperPlan(source.pdf,o,page):calibration(base,meta,o)):plan;
       const result=kind==='native'?await MTPdf.print(out,name,job.signal,status):
         await MTPdf.save(out,name+(trial?'-试打印':'')+'.pdf',job.signal,status);
       status(trial&&!mobile?'试印页已生成，请按 100% 打印':result);
     }catch(e){if(job.signal.aborted)status('已取消导出');else error(e);}
     finally {
-      if(trial)out?.host.remove();
+      if(trial)out?.host?.remove();
       job=null;$('.mt-work').inert=false;act('close').textContent='×';act('close').setAttribute('aria-label','关闭');busy(false);
     }
   }
@@ -686,7 +785,9 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,par
     const f=e.target;
     if(!f.name||job)return;
     if(f.type==='number' && (f.value===''||f.valueAsNumber<+f.min||f.valueAsNumber>+f.max))return;
-    o=settings('custom',{...o,[f.name]:f.type==='checkbox'?f.checked:Number(f.value)});
+    const start=source?page*o.cols*o.rows:0;
+    o=options('custom',{...o,[f.name]:f.type==='checkbox'?f.checked:Number(f.value)});
+    if(source){page=Math.floor(start/(o.cols*o.rows));}
     update(f.type==='number'?f:null);queue();
   };
   d.addEventListener('focusout',e=>{if(e.target.name && e.target.type==='number')update();});
@@ -698,7 +799,12 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,par
     const k=b.dataset.do;
     if(k==='close')return close();
     if(job)return;
-    if(b.dataset.mode){o=settings(b.dataset.mode,o);update();queue(true,0);return;}
+    if(b.dataset.mode){
+      const start=source?page*o.cols*o.rows:0;
+      o=options(b.dataset.mode,o);
+      if(source)page=Math.floor(start/(o.cols*o.rows));
+      update();queue(true,0);return;
+    }
     switch(k) {
       case 'save':
         try {
@@ -719,5 +825,5 @@ async function open(id,name,markdown,system,onpictures,defaults,saveDefaults,par
   };
   d.showModal();update();await prepare();
 }
-window.MTPrint={open,menu,active:()=>!!active,back(){if(!active)return false;active();return true;}};
+window.MTPrint={open,menu,pdf:pdfPrint,active:()=>!!active,back(){if(!active)return false;active();return true;}};
 })();

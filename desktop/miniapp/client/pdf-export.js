@@ -25,23 +25,23 @@ function dataUrl(blob) {
 // on Android rather than crossing the JS bridge with one large base64 string.
 // Overlay a searchable transcript at the measured text positions. PDF readers
 // use ToUnicode for selection. The visible type remains rendered by the WebView.
-async function textLayer({root:paper,pages,slices},signal) {
-  const bounds = paper.getBoundingClientRect();
+async function textLayer({root:paper,pages,slices,landscape},signal) {
+  const bounds = paper?.getBoundingClientRect()||{top:0,left:0};
   const codes = new Map();
   const range = document.createRange();
-  const walker = document.createTreeWalker(paper, NodeFilter.SHOW_TEXT);
+  const walker = paper&&document.createTreeWalker(paper, NodeFilter.SHOW_TEXT);
   const groups = pages.map(() => []);
   const hex = n => n.toString(16).padStart(2,'0');
-  function add(str, box) {
+  function add(str, box, page) {
     if (!str.length || !box.width || !box.height) return;
     const y = box.top - bounds.top;
     const mid = y + box.height / 2;
-    let lo = 0, hi = slices.length;
+    let lo = 0, hi = slices?.length||0;
     while (lo+1 < hi) {
       const m = (lo+hi)>>1;
       if (slices[m].y <= mid) lo=m; else hi=m;
     }
-    const slice = slices[lo];
+    const slice = slices?slices[lo]:{page,left:0,top:0,y:0};
     const x = box.left - bounds.left;
     const chars = Array.from(str);
     const unit = box.width / chars.length;
@@ -50,7 +50,7 @@ async function textLayer({root:paper,pages,slices},signal) {
       if (!run) return;
       const fixed = v => v.toFixed(3);
       const tx = ((slice.left ?? 32)+x+start*unit)*595.28/WIDTH;
-      const ty = (HEIGHT-(slice.top ?? 30)-(y-slice.y)-box.height*.83)*841.89/HEIGHT;
+      const ty = ((landscape?WIDTH:HEIGHT)-(slice.top ?? 30)-(y-slice.y)-box.height*.83)*841.89/HEIGHT;
       groups[slice.page ?? lo].push('/F'+last+' 1 Tf '+fixed(unit*595.28/WIDTH)+' 0 0 '+fixed(box.height*841.89/HEIGHT)+' '+fixed(tx)+' '+fixed(ty)+' Tm <'+run+'> Tj');
     }
     for (let i=0; i<chars.length; i++) {
@@ -80,7 +80,7 @@ async function textLayer({root:paper,pages,slices},signal) {
     scan(node,mid,end);
   }
   let scanned=0;
-  for(let node; (node=walker.nextNode());) {
+  for(let node; walker&&(node=walker.nextNode());) {
     if (++scanned%700===0) {await pause();signal.throwIfAborted();}
     if ((!node.data.trim() && !node.parentElement.closest('pre')) || node.parentElement.closest('style,svg,[hidden]')) continue;
     scan(node,0,node.length);
@@ -110,7 +110,7 @@ async function textLayer({root:paper,pages,slices},signal) {
       obj('',enc.encode(cmap+'endcmap\nCMapName currentdict /CMap defineresource pop\nend end'));
     }
   }
-  return { groups, fonts };
+  return { groups, fonts, add, landscape };
 }
 
 function fileWriter(name, bridge) {
@@ -196,9 +196,10 @@ function pdfWriter(file) {
     },
     async page(bytes, canvas) {
       const n = offsets.length;
-      obj('/Type /Page /Parent 2 0 R /MediaBox [0 0 595.28 841.89] /Resources << /Font '+fontId+' 0 R /XObject << /I '+(n+1)+' 0 R >> >> /Contents '+(n+2)+' 0 R');
+      const dims=layer.landscape?['841.89','595.28']:['595.28','841.89'];
+      obj('/Type /Page /Parent 2 0 R /MediaBox [0 0 '+dims.join(' ')+'] /Resources << /Font '+fontId+' 0 R /XObject << /I '+(n+1)+' 0 R >> >> /Contents '+(n+2)+' 0 R');
       obj('/Type /XObject /Subtype /Image /Width '+canvas.width+' /Height '+canvas.height+' /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode',bytes);
-      obj(...await textStream(enc.encode('q 595.28 0 0 841.89 0 0 cm /I Do Q\nBT 3 Tr\n'+layer.groups[(n-3)/3].join('\n')+'\nET')));
+      obj(...await textStream(enc.encode('q '+dims.join(' 0 0 ')+' 0 0 cm /I Do Q\nBT 3 Tr\n'+layer.groups[(n-3)/3].join('\n')+'\nET')));
     },
     finish() {
       layer.fonts(obj,fontId);
@@ -232,7 +233,8 @@ function sheet(plan, index) {
   layer.append(num);
   return layer;
 }
-async function paint(canvas,plan,i) {
+async function paint(canvas,plan,i,signal,add) {
+  if(plan.paint)return plan.paint(canvas,i,signal,add);
   const page=sheet(plan,i);
   page.prepend(element('style','',plan.css));
   const svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+canvas.width+'" height="'+canvas.height+
@@ -259,11 +261,11 @@ async function save(plan,name,signal,status) {
     const index=await textLayer(plan,signal);
     signal.throwIfAborted();
     writer.start(count,index);
-    canvas.width=Math.round(WIDTH*SCALE);canvas.height=Math.round(HEIGHT*SCALE);
+    canvas.width=Math.round((plan.width||WIDTH)*SCALE);canvas.height=Math.round((plan.height||HEIGHT)*SCALE);
     for(let i=0;i<count;i++) {
       status('正在生成第 '+(i+1)+' / '+count+' 页');
       await pause();signal.throwIfAborted();
-      await paint(canvas,plan,i);
+      await paint(canvas,plan,i,signal,index.add);
       signal.throwIfAborted();
       const blob=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.96));
       if (!blob) throw Error('无法编码第 '+(i+1)+' 页');
@@ -305,5 +307,18 @@ async function print(plan,name,signal,status) {
     host.remove();rules.remove();
   }
 }
-window.MTPdf={WIDTH,HEIGHT,SCALE,element,pause,dataUrl,paint,save,print};
+async function copy(file,live,status){
+  const writer=fileWriter(file.name,window.AndroidBridge);
+  try{
+    for(let pos=0;pos<file.size;pos+=524288){
+      if(!live())throw Error('已取消');
+      status('正在复制 PDF · '+Math.floor(100*pos/file.size)+'%');
+      const chunk=await file.slice(pos,pos+524288).arrayBuffer();
+      if(!live())throw Error('已取消');
+      writer.write(new Uint8Array(chunk));
+    }
+    return writer.finish();
+  }finally{writer.cancel();}
+}
+window.MTPdf={copy,WIDTH,HEIGHT,SCALE,element,pause,dataUrl,paint,save,print};
 })();

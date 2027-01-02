@@ -8,7 +8,7 @@
 
   var STORAGE_KEY = 'marktext.replica.v1';
   var VIEW_KEY = 'marktext.replica.view.v1';
-  var APP_VERSION = '1.2.2';
+  var APP_VERSION = '1.3.0';
   var DEFAULT_SETTINGS = {
     theme: 'system',
     fontSize: 16,
@@ -3203,6 +3203,24 @@
     if (ui.mobileView === 'library') renderMobileLibraryList();
   }
 
+  const readerHooks={icon,async useText(action,name,content,target,live){
+    const base=sanitizeFileName(name.replace(/\.pdf$/i,''))+'-文字';
+    if(action==='save-as')return saveFile(base+'.md',content,'text/markdown');
+    if(action==='export-html')return saveFile(base+'.html',MTMD.renderHTMLDocument(base,content),'text/html');
+    if(action!=='edit')return;
+    if(ui.editing)commitEditing();
+    if(!await flushSave())throw Error('当前编辑尚未保存，无法新建副本');
+    if(!live())return;
+    await createDocument({title:uniqueDocTitle(base+'.md'),folder:'导入',content});
+    if(live())MTReader.close();
+    resetEditingFlags();resetHistory();dirtyCounter=savedCounter=0;ui.saveState='saved';
+    refreshCache();renderAll();saveViewState();
+    const sc=$('#editor-scroll');
+    const anchor=document.querySelectorAll('#editor-doc h1')[target-1];
+    if(anchor)anchor.scrollIntoView({block:'start',behavior:'instant'});else sc.scrollTop=0;
+    showToast('已创建可编辑的文字副本，图片和原排版保留在 PDF 中',4500);
+  }};
+
   async function handleFileImport(e) {
     const files=Array.from(e.target.files||[]);
     e.target.value='';
@@ -3295,7 +3313,7 @@
         (attached?' · 已载入 '+attached+' 张图片':'')+(missing?' · '+missing+' 张图片路径无法访问':''),3500);
     }
     if(problems.length)showToast(problems.join('，'),6500);
-    if(reader){refreshLibrary();await MTReader.open(reader,refreshLibrary);}
+    if(reader){refreshLibrary();await MTReader.open(reader,refreshLibrary,readerHooks);}
   }
 
 
@@ -3687,7 +3705,7 @@
       if(reference.dataset.forget) MTReader.forget(reference.dataset.forget,refreshLibrary);
       else {
         var item=MTFiles.library.find(x=>x.id===reference.dataset.reference);
-        if(item) void MTReader.open(item,refreshLibrary);
+        if(item) void MTReader.open(item,refreshLibrary,readerHooks);
       }
       return;
     }
@@ -3875,7 +3893,7 @@
   };
 
   window.__androidBack = function () {
-    if (MTReader.close() || window.MTPrint.back()) return true;
+    if (window.MTPrint.back() || MTReader.back()) return true;
     if (ui.menuOpen || ui.modal) { closeOverlays(); return true; }
     var pop = $('#popover-root');
     if (pop && pop.innerHTML) { closePopover(); return true; }
